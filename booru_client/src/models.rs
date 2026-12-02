@@ -271,8 +271,7 @@ impl MoebooruRawPost {
 #[derive(Debug, Clone, Deserialize)]
 pub struct MoebooruRawPool {
     pub id: u64,
-    #[serde(default)]
-    pub name: String,
+    pub name: Option<String>,
     #[serde(default)]
     pub post_count: u32,
     #[serde(default)]
@@ -286,7 +285,7 @@ impl MoebooruRawPool {
         let post_ids = self.posts.iter().map(|p| p.id).collect();
         BooruPoolInfo {
             id: self.id,
-            name: self.name,
+            name: self.name.unwrap_or_default(),
             post_count: self.post_count,
             post_ids,
             description: self.description,
@@ -371,8 +370,7 @@ impl DanbooruRawPost {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DanbooruRawPool {
     pub id: u64,
-    #[serde(default)]
-    pub name: String,
+    pub name: Option<String>,
     #[serde(default)]
     pub post_count: u32,
     #[serde(default)]
@@ -392,7 +390,7 @@ impl DanbooruRawPool {
             .map(|dt| dt.with_timezone(&Utc));
         BooruPoolInfo {
             id: self.id,
-            name: self.name,
+            name: self.name.unwrap_or_default(),
             post_count: self.post_count,
             post_ids: self.post_ids,
             description: self.description,

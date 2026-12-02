@@ -5,7 +5,10 @@ use pixiv_client::{self, Illust};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
+
+const COLLECTION_TITLE: &str = "Pixiv 合集";
+const ARTICLE_TITLE: &str = "pixivision 专题";
 
 // Pixiv's publication dates use Japan Standard Time, independent of the host TZ.
 pub const SEARCH_TIMEZONE: chrono::FixedOffset = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
@@ -17,6 +20,7 @@ pub struct PixivClient {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GalleryCursor {
+    title: Option<String>,
     next: SourcePage,
     work_ids: VecDeque<u64>,
     works: VecDeque<OriginalWork>,
@@ -182,7 +186,7 @@ impl PixivClient {
         source: &PixivGallery,
         cursor: Option<GalleryCursor>,
         limit: usize,
-    ) -> Result<(Vec<(String, String)>, Option<GalleryCursor>)> {
+    ) -> Result<(Vec<(String, String)>, Option<GalleryCursor>, String)> {
         let mut cursor = cursor.unwrap_or_default();
         let mut images = Vec::new();
         let mut details_left = 100;
@@ -200,6 +204,13 @@ impl PixivClient {
                 details_left -= 1;
                 let detail = self.client.illust_detail(id).await?;
                 cursor.work_ids.pop_front();
+                let name = detail.illust.user.name.trim();
+                if cursor.title.is_none()
+                    && matches!(source, PixivGallery::Author(id) if *id == detail.illust.user.id)
+                    && !name.is_empty()
+                {
+                    cursor.title = Some(format!("{name}的作品"));
+                }
                 cursor.queue_static_works([detail.illust]);
             } else {
                 if lists_left == 0 {
@@ -218,7 +229,58 @@ impl PixivClient {
         let more = !cursor.works.is_empty()
             || !cursor.work_ids.is_empty()
             || !matches!(cursor.next, SourcePage::End);
-        Ok((images, more.then_some(cursor)))
+        let title = match cursor.title.take() {
+            Some(title) => title,
+            None => self.gallery_title(source).await,
+        };
+        let next = more.then(|| {
+            cursor.title = Some(title.clone());
+            cursor
+        });
+        Ok((images, next, title))
+    }
+
+    async fn gallery_title(&self, source: &PixivGallery) -> String {
+        let (result, fallback) = match source {
+            // Old cursors can contain queued images without the title from their source page.
+            PixivGallery::Collection(id) => (
+                self.client.collection(id).await.map(|(title, _)| title),
+                COLLECTION_TITLE,
+            ),
+            PixivGallery::Pixivision { lang, id } => (
+                self.client
+                    .pixivision_work_page(lang, *id, 1)
+                    .await
+                    .map(|(_, _, title)| title),
+                ARTICLE_TITLE,
+            ),
+            PixivGallery::Bookmarks(id) | PixivGallery::Author(id) => {
+                let (kind, fallback) = if matches!(source, PixivGallery::Bookmarks(_)) {
+                    ("公开收藏", "Pixiv 公开收藏")
+                } else {
+                    ("作品", "Pixiv 作者作品")
+                };
+                let title = self.client.user_detail(*id).await.map(|detail| {
+                    let name = detail.user.name.trim();
+                    (!name.is_empty()).then(|| format!("{name}的{kind}"))
+                });
+                (title, fallback)
+            }
+            PixivGallery::Tag(word) => return word.clone(),
+            PixivGallery::Ranking { mode, date, .. } => {
+                let name = super::model::RankingMode::from_str(mode)
+                    .map_or("排行榜", |mode| mode.display_name());
+                return format!("{name} {date}");
+            }
+        };
+        match result {
+            Ok(Some(title)) => title,
+            Ok(None) => fallback.to_owned(),
+            Err(error) => {
+                warn!(%error, "Could not load Pixiv gallery title");
+                fallback.to_owned()
+            }
+        }
     }
 
     async fn load_gallery_page(
@@ -229,7 +291,9 @@ impl PixivClient {
     ) -> Result<()> {
         let next = match source {
             PixivGallery::Collection(id) => {
-                cursor.work_ids = self.client.collection_work_ids(id).await?.into();
+                let (title, ids) = self.client.collection(id).await?;
+                cursor.title = Some(title.unwrap_or_else(|| COLLECTION_TITLE.to_owned()));
+                cursor.work_ids = ids.into();
                 None
             }
             PixivGallery::Author(id) => {
@@ -238,7 +302,10 @@ impl PixivClient {
             }
             PixivGallery::Pixivision { lang, id } => {
                 let page = u32::try_from(position.unwrap_or(1))?;
-                let (ids, next) = self.client.pixivision_work_page(lang, *id, page).await?;
+                let (ids, next, title) = self.client.pixivision_work_page(lang, *id, page).await?;
+                cursor
+                    .title
+                    .get_or_insert_with(|| title.unwrap_or_else(|| ARTICLE_TITLE.to_owned()));
                 cursor.work_ids.extend(
                     ids.into_iter()
                         .filter(|id| cursor.pixivision_seen.insert(*id)),
@@ -457,8 +524,9 @@ mod tests {
             .queue_tag_page(page(&[9, 8, 7], Some(3)), 0)
             .unwrap()
             .unwrap();
-        let saved = serde_json::to_string(&cursor).unwrap();
-        let mut cursor: GalleryCursor = serde_json::from_str(&saved).unwrap();
+        let mut legacy = serde_json::to_value(&cursor).unwrap();
+        legacy.as_object_mut().unwrap().remove("title");
+        let mut cursor: GalleryCursor = serde_json::from_value(legacy).unwrap();
         assert!(cursor
             .queue_tag_page(page(&[8, 6, 5], Some(5)), offset)
             .is_err());
@@ -502,14 +570,16 @@ mod tests {
         })
         .unwrap();
         let source = PixivGallery::Bookmarks(1);
-        let (first, next) = client
+        cursor.title = Some("春色的公开收藏".into());
+        let (first, next, title) = client
             .gallery_image_batch(&source, Some(cursor), 2)
             .await
             .unwrap();
         assert_eq!(first.len(), 2);
+        assert_eq!(title, "春色的公开收藏");
         let saved = serde_json::to_string(&next.unwrap()).unwrap();
         let cursor = serde_json::from_str(&saved).unwrap();
-        let (second, end) = client
+        let (second, end, resumed_title) = client
             .gallery_image_batch(&source, Some(cursor), 2)
             .await
             .unwrap();
@@ -520,6 +590,7 @@ mod tests {
                 ("456_p0.png".into(), "https://i.pximg.net/456_p0.png".into())
             ]
         );
+        assert_eq!(resumed_title, title);
         assert!(end.is_none());
     }
 }

@@ -116,6 +116,8 @@
 | `logging.level` | `PIX__LOGGING__LEVEL` | 日志级别（info、debug、warn） | `"info"` |
 | `scheduler.cache_retention_days` | - | 缓存保留天数 | `7` |
 
+集合的 Telegraph 阅读页使用配置好的 Telegraph 账号和 `[image_upload]` 图床，无需启用 E-Hentai 下载。集合准备或上传图片失败时，`ehentai.max_retry_count` 控制额外尝试次数（默认 10 次）。
+
 ## 命令
 
 ### 用户命令
@@ -135,10 +137,10 @@
   - 编辑敏感标签
   - 编辑排除标签
 - `/cancel` - 取消当前设置操作
-- `/download <url|id> [limit=N]` - 下载作品原图；输入集合链接时分批发送 ZIP。也可回复含链接的消息。
-- `/telegraph <url> [limit=N]` - 将集合分批发布为 Telegraph 阅读页，也支持 E-Hentai 画廊。集合导出使用已配置的 Telegraph 账号和 `[image_upload]` 图床，无需启用 E-Hentai 下载。也可回复含链接的消息。
+- `/download <链接|作品ID>` - 下载作品原图；使用集合链接时，机器人发送 ZIP 文件。
+- `/telegraph <链接>` - 获取集合或 E-Hentai 画廊的 Telegraph 阅读链接。
 
-两个命令每次可导出一个集合，支持以下链接：
+要下载或在线阅读一个集合，在命令后粘贴一个集合链接，或用不带参数的命令回复含该链接的消息。支持以下集合：
 
 | 来源 | 链接示例 |
 | --- | --- |
@@ -150,11 +152,9 @@
 | pixivision 专题文章 | `https://www.pixivision.net/ja/a/10351` |
 | 已配置的 Danbooru／Moebooru 图池 | `https://danbooru.donmai.us/pools/123`、`https://yande.re/pool/show/123` |
 
-集合命令会先回复任务编号，随后在后台按顺序处理。每批最多导出 50 张图片，单独发送 ZIP 或 Telegraph 阅读链接。还有条目可查看时，原发起人可在原聊天点击「下载更多」或「继续生成下一批」。如果一段里全是视频或动图，只提示继续查找，不发送空文件。
+ZIP 文件和阅读页使用合集或专题的标题，并标出本组的图片范围；作者作品和公开收藏使用作者昵称。每组按原顺序收录最多 50 张静态图片，不含视频、动图封面或文章装饰图。发起人可以在原聊天点击「下载下一组」或「生成下一组阅读链接」继续。如果这一组没有静态图片，仍可用按钮查找后面的作品。每个 ZIP 须符合机器人的单文件大小限制。
 
-集合读取、下载或打包失败，以及图床上传返回错误时，当前批次按 `ehentai.max_retry_count` 重试（默认额外 10 次）。首次等待 2 分钟，之后逐次翻倍，最长 24 小时；等待期间其他任务照常处理。重试可能再次上传该批已传的图片。为避免重复建页或发消息，已开始建页或 Telegram 投递时发生的失败不会自动重发。
-
-例如，`/download https://www.pixiv.net/ranking.php?mode=weekly&date=20260115 limit=80` 按榜单顺序导出最多 80 张图片：首批最多 50 张，续页最多 30 张。`limit=N` 仅用于 Pixiv 日期榜，取值 1–100，默认 100；这是跨批次的总图片上限，多页作品逐张计数。集合导出不包含视频、动图作品的预览封面或文章装饰图。每批 ZIP 须符合所用 Telegram Bot API 的单文件大小限制。
+仅 Pixiv 日期榜支持在链接后加 `limit=N`，指定所有组加起来最多取多少张图片（1 到 100，默认 100）。多页作品按图片张数计算。例如，`/download https://www.pixiv.net/ranking.php?mode=weekly&date=20260115 limit=80` 最多下载 80 张；如果第一个 ZIP 含 50 张，后续最多还能下载 30 张。
 
 Pixiv 标记为 AI 生成的作品会在标签首位显示 `#AI生成`，并参与标签过滤和敏感遮罩匹配：
 

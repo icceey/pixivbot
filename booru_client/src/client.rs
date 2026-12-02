@@ -145,12 +145,12 @@ impl BooruClient {
             .collect()
     }
 
-    /// Fetch one Moebooru pool page, returning its pool-wide post count and server order.
+    /// Fetch the pool-wide post count, posts in server order, and pool name from one page.
     pub async fn get_moebooru_pool_posts_page(
         &self,
         pool_id: u64,
         page: u32,
-    ) -> Result<(u32, Vec<BooruPost>)> {
+    ) -> Result<(u32, Vec<BooruPost>, String)> {
         let pool = self.get_moebooru_pool_page(pool_id, Some(page)).await?;
         Ok((
             pool.post_count,
@@ -158,6 +158,7 @@ impl BooruClient {
                 .into_iter()
                 .map(MoebooruRawPost::into_booru_post)
                 .collect(),
+            pool.name.unwrap_or_default(),
         ))
     }
 

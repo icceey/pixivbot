@@ -23,16 +23,17 @@ impl BotHandler {
         }
         .await;
         let text = match result {
-            Ok(id) => {
+            Ok(_) => {
                 self.collection_wakeup.notify_one();
-                format!(
-                    "「{}」已加入后台队列（任务 #{id}），每批最多 50 张。",
-                    source.title()
-                )
+                if telegraph {
+                    "已收到链接。稍后会在这里发送阅读链接，每组最多 50 张静态图片。"
+                } else {
+                    "已收到链接。稍后会在这里发送 ZIP 文件，每份最多 50 张静态图片。"
+                }
             }
             Err(e) => {
                 error!("Failed to queue collection for chat {chat_id}: {e:#}");
-                "❌ 无法加入集合导出队列，请稍后重试。".to_string()
+                "❌ 暂时无法处理这个链接，请稍后重试。"
             }
         };
         bot.send_message(chat_id, text).await?;
@@ -70,13 +71,15 @@ impl BotHandler {
         let text = match result {
             Ok(ResumeResult::Queued) => {
                 self.collection_wakeup.notify_one();
-                "下一批已加入队列。"
+                "已收到，下一组图片准备好后会发在这里。"
             }
-            Ok(ResumeResult::Publishing) => "上一批正在确认，请稍后再按。",
-            Ok(ResumeResult::Unavailable) => "此按钮不可用，或已处理。请由原发起人在原聊天中续取。",
+            Ok(ResumeResult::Publishing) => "请稍等片刻，再点击按钮获取下一组。",
+            Ok(ResumeResult::Unavailable) => {
+                "这个按钮现在不可用。请由发起人在原聊天中点击最新一组的按钮。"
+            }
             Err(e) => {
                 error!("Could not resume collection: {e:#}");
-                "暂时无法续取，请稍后再试。"
+                "暂时无法获取下一组，请稍后再试。"
             }
         };
         bot.answer_callback_query(q.id.clone()).text(text).await?;

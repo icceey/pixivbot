@@ -210,8 +210,8 @@ impl PixivClient {
         self.get("/v1/user/bookmarks/illust", &params).await
     }
 
-    /// 获取官方合集中的作品 ID，按页面视觉位置排序。
-    pub async fn collection_work_ids(&self, collection_id: &str) -> Result<Vec<u64>> {
+    /// 获取合集标题和按页面视觉位置排序的作品 ID。
+    pub async fn collection(&self, collection_id: &str) -> Result<(Option<String>, Vec<u64>)> {
         if collection_id.is_empty() || !collection_id.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(Error::Other("Invalid Pixiv collection ID".to_string()));
         }
@@ -220,7 +220,7 @@ impl PixivClient {
         ))
         .map_err(|error| Error::Other(format!("Invalid Pixiv collection URL: {error}")))?;
         let text = self.anonymous_get_text(url).await?;
-        crate::gallery::collection_work_ids(&text)
+        crate::gallery::collection(&text, collection_id)
     }
 
     /// 获取作者主页中全部插画和漫画作品 ID。
@@ -239,7 +239,7 @@ impl PixivClient {
         lang: &str,
         article_id: u64,
         page_number: u32,
-    ) -> Result<(Vec<u64>, Option<u32>)> {
+    ) -> Result<(Vec<u64>, Option<u32>, Option<String>)> {
         if page_number == 0 {
             return Err(Error::Other("Pixivision pages start at one".into()));
         }
@@ -259,7 +259,7 @@ impl PixivClient {
         }
         let html = self.anonymous_get_text(url.clone()).await?;
         let page = crate::gallery::pixivision_page(&html, &url, lang, article_id, page_number)?;
-        Ok((page.work_ids, page.next_page))
+        Ok((page.work_ids, page.next_page, page.title))
     }
 
     /// 获取 pixivision 正文中按展示顺序出现的全部作品 ID。
@@ -268,7 +268,7 @@ impl PixivClient {
         let mut work_ids = Vec::new();
         let mut seen = std::collections::HashSet::new();
         loop {
-            let (ids, next_page) = self
+            let (ids, next_page, _) = self
                 .pixivision_work_page(lang, article_id, page_number)
                 .await?;
             work_ids.extend(ids.into_iter().filter(|work_id| seen.insert(*work_id)));
