@@ -14,7 +14,7 @@ use teloxide::types::MessageEntityKind;
 use url::Url;
 
 const MAX_RANKING_LIMIT: usize = 100;
-const MIXED_INPUT: &str = "一次只能导出一个集合，不能同时提供其他链接或作品 ID。";
+const MIXED_INPUT: &str = "请单独发送一个集合链接，其他作品请分开发送。";
 
 static URLS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s<>"'`(){}，。；！？、（）【】《》]+"#)
@@ -36,8 +36,11 @@ impl BotHandler {
             return Ok(false);
         };
         if telegraph && !self.has_telegraph {
-            bot.send_message(chat_id, "❌ Telegraph 未配置，无法生成阅读链接。")
-                .await?;
+            bot.send_message(
+                chat_id,
+                "❌ 暂时无法生成阅读链接。可用 /download 下载 ZIP 文件。",
+            )
+            .await?;
             return Ok(true);
         }
         let Some(actor) = permissions::message_actor(msg) else {
@@ -215,7 +218,7 @@ fn collection_from_url(url: &Url, registry: &BooruSiteRegistry) -> Option<Parsed
                             id,
                         })
                     })
-                    .ok_or("无效的 pixivision 文章 ID。"),
+                    .ok_or("请从 pixivision 专题文章页面复制完整链接。"),
             ),
             _ => None,
         },
@@ -243,12 +246,12 @@ fn pixiv_collection(url: &Url, segments: &[&str]) -> Option<Result<PixivGallery,
         ["collections", id] => Some(
             (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
                 .then(|| PixivGallery::Collection((*id).to_owned()))
-                .ok_or("无效的 Pixiv 合集 ID。"),
+                .ok_or("请从 Pixiv 合集页面复制完整链接。"),
         ),
         ["users", id] | ["users", id, "artworks"] => Some(
             positive_id(id)
                 .map(PixivGallery::Author)
-                .ok_or("无效的 Pixiv 作者 ID。"),
+                .ok_or("请从 Pixiv 作者主页复制完整链接。"),
         ),
         ["users", id, "bookmarks", "artworks", tag @ ..] => {
             let public = match query.next() {
@@ -260,7 +263,7 @@ fn pixiv_collection(url: &Url, segments: &[&str]) -> Option<Result<PixivGallery,
             } else {
                 positive_id(id)
                     .map(PixivGallery::Bookmarks)
-                    .ok_or("无效的 Pixiv 收藏用户 ID。")
+                    .ok_or("请从 Pixiv 公开收藏页面复制完整链接。")
             })
         }
         ["tags", tag, "artworks"] => Some(if query.next().is_some() {
@@ -273,7 +276,7 @@ fn pixiv_collection(url: &Url, segments: &[&str]) -> Option<Result<PixivGallery,
         ["ranking.php"] => {
             let mut mode = None;
             let mut date = None;
-            let invalid = "请提供 Pixiv 日期榜链接，mode 为 daily、weekly 或 monthly，date 为有效的 YYYYMMDD。";
+            let invalid = "请在 Pixiv 日榜、周榜或月榜中选择日期，再复制榜单链接。";
             for (key, value) in query {
                 match (key.as_ref(), value.as_ref()) {
                     ("mode", "daily") if mode.is_none() => mode = Some("day"),
@@ -305,7 +308,7 @@ fn pixiv_collection(url: &Url, segments: &[&str]) -> Option<Result<PixivGallery,
 }
 
 fn pool_from_url(url: &Url, registry: &BooruSiteRegistry) -> Option<ParsedSource> {
-    const UNCONFIGURED: &str = "仅支持已配置的 Danbooru 或 Moebooru pool。";
+    const UNCONFIGURED: &str = "请使用已启用的 Danbooru 或 Moebooru 站点的图池链接。";
     let candidates = registry.iter().filter_map(|site| {
         let base = Url::parse(&site.config.base_url).ok()?;
         if base.host_str() != url.host_str() {
@@ -359,19 +362,24 @@ fn parse_pool_path(url: &Url, path: &str) -> Option<Result<(BooruEngineType, u64
                 id.filter(|_| ids.next().is_none()),
             )
         }
-        ["pools", ..] | ["pool", "show", ..] => return Some(Err("无效的 Booru pool 链接。")),
+        ["pools", ..] | ["pool", "show", ..] => {
+            return Some(Err("请从 Booru 图池页面复制完整链接。"))
+        }
         [.., "index.php"]
             if url
                 .query_pairs()
                 .any(|(key, value)| key == "page" && value == "pool") =>
         {
             return Some(Err(
-                "仅支持已配置的 Danbooru 或 Moebooru pool，不支持 Gelbooru pool。",
+                "暂不支持 Gelbooru 图池。请使用 Danbooru 或 Moebooru 图池链接。",
             ))
         }
         _ => return None,
     };
-    Some(id.map(|id| (engine, id)).ok_or("无效的 Booru pool ID。"))
+    Some(
+        id.map(|id| (engine, id))
+            .ok_or("请从 Booru 图池页面复制完整链接。"),
+    )
 }
 
 #[cfg(test)]

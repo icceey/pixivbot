@@ -38,22 +38,6 @@ pub(crate) enum CollectionSource {
     Pool { site: String, id: u64 },
 }
 
-impl CollectionSource {
-    pub(crate) fn title(&self) -> String {
-        match self {
-            Self::Pixiv(gallery) => match gallery {
-                PixivGallery::Author(id) => format!("Pixiv 作者 {id}"),
-                PixivGallery::Bookmarks(id) => format!("Pixiv 公开收藏 {id}"),
-                PixivGallery::Collection(id) => format!("Pixiv 合集 {id}"),
-                PixivGallery::Pixivision { id, .. } => format!("pixivision {id}"),
-                PixivGallery::Ranking { mode, date, .. } => format!("Pixiv {mode} {date}"),
-                PixivGallery::Tag(tag) => format!("Pixiv 标签 {tag}"),
-            },
-            Self::Pool { site, id } => format!("{site} pool {id}"),
-        }
-    }
-}
-
 pub struct CollectionEngineConfig {
     pub repo: Arc<Repo>,
     pub bot: ThrottledBot,
@@ -94,7 +78,7 @@ impl CollectionEngine {
         for job in self.repo.recover_collection_jobs().await? {
             self.notify_collection_problem(
                 &job,
-                "发布时服务已重启，本批结果未确认，请核对聊天记录；不会自动重发。",
+                "无法确认这一组是否已经发出，不会自动重发。请先查看聊天记录；如需从头获取，请重新发送命令。",
             )
             .await;
         }
@@ -107,11 +91,13 @@ impl CollectionEngine {
                 .await?
                 .is_some()
             {
+                let output = if job.telegraph {
+                    "阅读链接"
+                } else {
+                    "ZIP 文件"
+                };
                 self.bot
-                    .send_message(
-                        ChatId(job.chat_id),
-                        format!("❌ 集合任务 #{}：{text}", job.id),
-                    )
+                    .send_message(ChatId(job.chat_id), format!("❌ {output}：{text}"))
                     .await?;
             }
             Ok(())
@@ -168,14 +154,17 @@ impl CollectionEngine {
                     );
                     return;
                 }
-                Ok(false) => "本批已达到重试上限，导出已停止。",
+                Ok(false) => "这一组图片未能准备好。请稍后重新发送命令。",
                 Err(e) => {
                     error!(
                         "Could not schedule retry for collection {}: {e:#}; batch error: {failure:#}",
                         job.id
                     );
-                    self.notify_collection_problem(job, "未能确认重试状态，请先核对聊天中的结果。")
-                        .await;
+                    self.notify_collection_problem(
+                        job,
+                        "暂时无法确认这一组是否已发送，请先查看聊天记录。",
+                    )
+                    .await;
                     return;
                 }
             }
@@ -183,7 +172,7 @@ impl CollectionEngine {
             if let Err(e) = self.repo.fail_collection_job(job.id).await {
                 error!("Could not close failed collection {}: {e:#}", job.id);
             }
-            "本批未能完成；请核对已收到的结果，再决定是否重新导出。"
+            "这一组未能完成。请先查看聊天记录，如果没有收到，请重新发送命令。"
         };
         error!(
             "Collection job {} batch {} stopped: {failure:#}",
@@ -210,21 +199,25 @@ impl CollectionEngine {
         };
         let limit = ranking_remaining.unwrap_or(BATCH_SIZE).min(BATCH_SIZE);
         let raw_cursor = job.cursor.as_deref();
-        let (images, mut next) = match &source {
+        let (images, mut next, title) = match &source {
             CollectionSource::Pixiv(gallery) => {
                 let cursor: Option<crate::pixiv::GalleryCursor> =
                     raw_cursor.map(serde_json::from_str).transpose()?;
-                let (images, next) = self
+                let (images, next, title) = self
                     .pixiv_client
                     .gallery_image_batch(gallery, cursor, limit)
                     .await
                     .context(CollectionRetryStage::Preparing)?;
-                (images, next.map(|c| serde_json::to_string(&c)).transpose()?)
+                (
+                    images,
+                    next.map(|c| serde_json::to_string(&c)).transpose()?,
+                    title,
+                )
             }
             CollectionSource::Pool { site, id } => {
                 let cursor: Option<crate::booru::PoolCursor> =
                     raw_cursor.map(serde_json::from_str).transpose()?;
-                let (images, next) =
+                let (images, next, title) =
                     pool_image_batch(&self.booru_registry, site, *id, cursor, limit)
                         .await
                         .map_err(|e| {
@@ -234,7 +227,11 @@ impl CollectionEngine {
                                 e
                             }
                         })?;
-                (images, next.map(|c| serde_json::to_string(&c)).transpose()?)
+                (
+                    images,
+                    next.map(|c| serde_json::to_string(&c)).transpose()?,
+                    title,
+                )
             }
         };
         if ranking_remaining == Some(images.len()) {
@@ -243,14 +240,13 @@ impl CollectionEngine {
         let keyboard = next.as_ref().map(|_| {
             InlineKeyboardMarkup::new([[InlineKeyboardButton::callback(
                 if job.telegraph {
-                    "继续生成下一批"
+                    "生成下一组阅读链接"
                 } else {
-                    "下载更多"
+                    "下载下一组"
                 },
                 format!("{COLLECTION_MORE_PREFIX}{}:{}", job.id, job.generation),
             )]])
         });
-        let title = source.title();
         let end = job.delivered + images.len() as i64;
         if images.is_empty() {
             self.begin_collection_delivery(job).await?;
@@ -258,7 +254,7 @@ impl CollectionEngine {
                 self.bot
                     .send_message(
                         ChatId(job.chat_id),
-                        format!("「{title}」：本段没有静态图片，可继续查找。"),
+                        format!("「{title}」：这一组没有静态图片，可点击下方按钮继续查找。"),
                     )
                     .reply_markup(markup)
                     .await?;
@@ -266,7 +262,7 @@ impl CollectionEngine {
                 self.bot
                     .send_message(
                         ChatId(job.chat_id),
-                        format!("「{title}」：没有更多可导出的静态图片。"),
+                        format!("「{title}」：没有更多静态图片了。"),
                     )
                     .await?;
             }
@@ -287,13 +283,23 @@ impl CollectionEngine {
                 .try_collect()
                 .await
                 .context(CollectionRetryStage::Preparing)?;
-            self.deliver_collection_files(
-                job,
-                &format!("{title}（第 {first}–{end} 张）"),
-                &files,
-                keyboard,
-            )
-            .await?;
+            let range = if first == end {
+                format!("（第 {first} 张）")
+            } else {
+                format!("（第 {first}–{end} 张）")
+            };
+            // Leave room for the range in Telegraph's 256-character title or a 255-byte ZIP filename.
+            let title_end = if job.telegraph {
+                title
+                    .char_indices()
+                    .nth(256 - range.chars().count())
+                    .map_or(title.len(), |(i, _)| i)
+            } else {
+                title.floor_char_boundary(255 - range.len() - ".zip".len())
+            };
+            let batch_title = format!("{}{range}", &title[..title_end]);
+            self.deliver_collection_files(job, &batch_title, &files, keyboard)
+                .await?;
         }
         self.repo.finish_collection_batch(job.id, end, next).await
     }

@@ -41,7 +41,7 @@ pub enum Command {
     #[command(description = "显示和管理聊天设置")]
     Settings,
     #[command(
-        description = "下载作品原图或分批导出集合 ZIP（每批最多 50 张）\n  用法: /download <作品URL|ID|集合URL> [limit=N] 或回复消息；limit 为 Pixiv 日期榜总上限"
+        description = "下载作品原图或集合 ZIP\n  用法: /download <作品链接|作品ID|集合链接>，或回复含链接的消息；仅 Pixiv 日期榜可加 limit=N 限制总张数"
     )]
     Download(String),
     #[command(description = "订阅 Booru 标签\n  用法: /bsub [ch=<频道ID>] <站点:标签> [过滤条件]")]
@@ -67,7 +67,7 @@ pub enum Command {
     #[command(description = "查看当前聊天的 E-Hentai 下载队列", parse_with = "split")]
     EStatus {},
     #[command(
-        description = "发布画廊或集合到 Telegraph（集合每批最多 50 张）\n  用法: /telegraph <画廊URL|集合URL> [limit=N] 或回复消息；limit 为 Pixiv 日期榜总上限"
+        description = "获取画廊或集合的 Telegraph 阅读链接\n  用法: /telegraph <画廊链接|集合链接>，或回复含链接的消息；仅 Pixiv 日期榜可加 limit=N 限制总张数"
     )]
     Telegraph(String),
     #[command(description = "取消当前设置操作")]
@@ -102,7 +102,7 @@ impl Command {
             BotCommand::new("settings", "显示和管理聊天设置"),
             BotCommand::new(
                 "download",
-                "下载作品或分批导出集合 ZIP - /download <链接|ID> [limit=N]",
+                "下载作品原图或集合 ZIP - /download <链接|作品ID>",
             ),
         ];
 
@@ -142,7 +142,7 @@ impl Command {
         if has_telegraph {
             commands.push(BotCommand::new(
                 "telegraph",
-                "生成 Telegraph 阅读链接 - /telegraph <链接> [limit=N]",
+                "获取画廊或集合的阅读链接 - /telegraph <链接>",
             ));
         }
 

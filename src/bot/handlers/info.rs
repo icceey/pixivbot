@@ -95,13 +95,12 @@ impl BotHandler {
    取消订阅排行榜
    \- 示例: `/unsubrank day`
 
-📥 `/download <作品URL|ID|集合URL> [limit=N]`
-   下载 Pixiv 作品原图，或将集合分批打包为 ZIP
-   \- 支持 Pixiv 作者作品、公开收藏、合集、日期榜、精确标签作品、pixivision 与 Booru pool
-   \- 标签链接使用 `/tags/<标签>/artworks`，请移除筛选参数
-   \- 可回复包含作品或集合链接的消息
-   \- 每批最多 50 张；还有图片时，原发起人可点击「下载更多」续页
-   \- `limit=N` 仅用于 Pixiv 日期榜，是累计导出的图片上限，范围 `1..100`，默认 `100`
+📥 `/download <作品链接|作品ID|集合链接>`
+   下载 Pixiv 作品原图，或获取集合的 ZIP 文件。也可用 `/download` 回复含链接的消息。
+   \- 每次只发一个集合链接：Pixiv 作者主页、合集、全部公开收藏、标签作品页、指定日期的日榜／周榜／月榜，或 pixivision 文章。也支持已启用的 Danbooru 和 Moebooru 站点的图池链接。
+   \- Pixiv 标签请用 `/tags/<标签>/artworks` 链接，去掉筛选参数。
+   \- 每个 ZIP 最多包含 50 张静态图片。要继续下载，由发起人在原聊天点击「下载下一组」。
+   \- 仅 Pixiv 日期榜可在链接后加 `limit=N`，设置总张数上限（1 到 100，默认 100）。
 
 🔑 `/enablechat [chat_id]` / `/disablechat [chat_id]`
    全局管理员可管理聊天；群主和群管理员自动获得当前群的管理权限
@@ -126,16 +125,15 @@ impl BotHandler {
 
         if self.has_telegraph {
             let target = if self.eh_client.is_some() {
-                "E\\-Hentai 画廊或有序合集"
+                "E\\-Hentai 画廊或集合"
             } else {
-                "有序合集"
+                "集合"
             };
             help_text.push_str(&format!(
-                "\n📰 `/telegraph <链接> [limit=N]`\n\
-                 将{target}发布为 Telegraph 阅读页面并返回链接\n\
-                 \\- 集合来源同 `/download`；可回复包含链接的消息\n\
-                 \\- 集合每批最多 50 张；还有图片时，原发起人可点击「继续生成下一批」\n\
-                 \\- `limit=N` 仅用于 Pixiv 日期榜，是累计导出的图片上限，范围 `1..100`，默认 `100`\n"
+                "\n📰 `/telegraph <链接>`\n\
+                 获取{target}的 Telegraph 阅读链接。也可用 `/telegraph` 回复含链接的消息。\n\
+                 \\- 支持的集合链接和日期榜 `limit=N` 用法同 `/download`。\n\
+                 \\- 集合每组最多 50 张静态图片。要继续阅读，由发起人在原聊天点击「生成下一组阅读链接」。\n"
             ));
         }
 

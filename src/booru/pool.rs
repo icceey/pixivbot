@@ -10,24 +10,28 @@ pub enum PoolCursor {
     Danbooru {
         remaining: VecDeque<u64>,
         pending_images: VecDeque<(String, String)>,
+        #[serde(default)]
+        name: String,
     },
     Moebooru {
         next_page: u32,
         post_count: Option<usize>,
         seen: HashSet<u64>,
         pending_images: VecDeque<(String, String)>,
+        #[serde(default)]
+        name: String,
     },
 }
 
-/// Fetch up to `limit` original images in pool order. `limit` must be positive.
-/// A scan can return fewer images (including none) with a cursor to resume.
+/// Fetch up to `limit` original images in pool order, the resume cursor, and the pool title.
+/// `limit` must be positive. A scan can return fewer images (including none) with a cursor.
 pub async fn pool_image_batch(
     registry: &BooruSiteRegistry,
     site: &str,
     id: u64,
     cursor: Option<PoolCursor>,
     limit: usize,
-) -> Result<(Vec<(String, String)>, Option<PoolCursor>)> {
+) -> Result<(Vec<(String, String)>, Option<PoolCursor>, String)> {
     let site = registry.get(site).context("Booru site is not configured")?;
     ensure!(limit > 0, "Pool image batch limit must be positive");
     let engine = site.client.engine_type();
@@ -48,11 +52,13 @@ pub async fn pool_image_batch(
                 }
                 PoolCursor::Danbooru {
                     remaining: pool.post_ids.into(),
+                    name: pool.name,
                     pending_images: VecDeque::new(),
                 }
             }
             BooruEngineType::Moebooru => PoolCursor::Moebooru {
                 next_page: 1,
+                name: String::new(),
                 post_count: None,
                 seen: HashSet::new(),
                 pending_images: VecDeque::new(),
@@ -68,12 +74,13 @@ pub async fn pool_image_batch(
     };
 
     let mut images = Vec::new();
-    let has_more = match (engine, &mut cursor) {
+    let (has_more, name) = match (engine, &mut cursor) {
         (
             BooruEngineType::Danbooru,
             PoolCursor::Danbooru {
                 remaining,
                 pending_images,
+                name,
             },
         ) => {
             const POST_BUDGET: usize = 100;
@@ -100,7 +107,7 @@ pub async fn pool_image_batch(
                 }
                 posts_left -= count;
             }
-            !pending_images.is_empty() || !remaining.is_empty()
+            (!pending_images.is_empty() || !remaining.is_empty(), name)
         }
         (
             BooruEngineType::Moebooru,
@@ -109,6 +116,7 @@ pub async fn pool_image_batch(
                 post_count,
                 seen,
                 pending_images,
+                name,
             },
         ) => {
             let mut pages_left = 5;
@@ -118,10 +126,13 @@ pub async fn pool_image_batch(
                 if images.len() == limit || *post_count == Some(seen.len()) || pages_left == 0 {
                     break;
                 }
-                let (count, posts) = site
+                let (count, posts, page_name) = site
                     .client
                     .get_moebooru_pool_posts_page(id, *next_page)
                     .await?;
+                if name.trim().is_empty() {
+                    *name = page_name;
+                }
                 let expected = *post_count.get_or_insert(count as usize);
                 let fetched = seen.len();
                 if count as usize != expected
@@ -145,11 +156,19 @@ pub async fn pool_image_batch(
                 *next_page += 1;
                 pages_left -= 1;
             }
-            !pending_images.is_empty() || *post_count != Some(seen.len())
+            (
+                !pending_images.is_empty() || *post_count != Some(seen.len()),
+                name,
+            )
         }
         _ => bail!("Pool cursor does not match the Booru engine"),
     };
-    Ok((images, has_more.then_some(cursor)))
+    let title = match name.trim() {
+        "" => "Booru 图集",
+        name => name,
+    }
+    .to_owned();
+    Ok((images, has_more.then_some(cursor), title))
 }
 
 fn original_image(post: BooruPost) -> Result<Option<(String, String)>> {

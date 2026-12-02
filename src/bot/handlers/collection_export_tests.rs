@@ -87,7 +87,7 @@ async fn mock_pool(server: &MockServer, id: u64, posts: &[(u64, &str)], requests
     Mock::given(method("GET"))
         .and(path(format!("/pools/{id}.json")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": id, "post_count": posts.len(), "post_ids": ids
+            "id": id, "name": "Moonrise", "post_count": posts.len(), "post_ids": ids
         })))
         .expect(requests)
         .mount(server)
@@ -433,6 +433,9 @@ async fn collection_worker_delivers_ordered_zip_batches_and_retries_telegraph_up
     assert!(!parts
         .iter()
         .any(|(headers, _)| headers.contains("name=\"reply_markup\"")));
+    assert!(parts
+        .iter()
+        .any(|(headers, _)| headers.contains("filename=\"Moonrise（第 51 张）.zip\"")));
     let (telegraph_job, scheduled_retry): (i64, i64) = timeout(DELIVERY_TIMEOUT, async {
         loop {
             let retry = repo
@@ -503,6 +506,8 @@ async fn collection_worker_delivers_ordered_zip_batches_and_retries_telegraph_up
         .iter()
         .find(|request| request.url.path() == "/createPage")
         .unwrap();
+    assert!(url::form_urlencoded::parse(&page.body)
+        .any(|(key, value)| key == "title" && value == "Moonrise（第 1–2 张）"));
     let (_, content) = url::form_urlencoded::parse(&page.body)
         .find(|(key, _)| key == "content")
         .expect("Telegraph page must include content");

@@ -15,6 +15,8 @@ struct AjaxEnvelope {
 #[derive(Debug, Deserialize)]
 struct CollectionBody {
     data: CollectionData,
+    #[serde(default)]
+    thumbnails: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +60,7 @@ struct ProfileAllBody {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PixivisionPage {
+    pub title: Option<String>,
     pub work_ids: Vec<u64>,
     pub next_page: Option<u32>,
 }
@@ -73,8 +76,19 @@ fn ajax_body<T: DeserializeOwned>(text: &str) -> Result<T> {
     Ok(serde_json::from_value(response.body)?)
 }
 
-pub(crate) fn collection_work_ids(text: &str) -> Result<Vec<u64>> {
+pub(crate) fn collection(text: &str, id: &str) -> Result<(Option<String>, Vec<u64>)> {
     let body: CollectionBody = ajax_body(text)?;
+    let title = body.thumbnails["collection"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(id))?["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+        });
     let mut tiles: Vec<_> = body
         .data
         .detail
@@ -98,7 +112,7 @@ pub(crate) fn collection_work_ids(text: &str) -> Result<Vec<u64>> {
         .collect::<Result<Vec<u64>>>()?;
     let mut seen = HashSet::new();
     work_ids.retain(|work_id| seen.insert(*work_id));
-    Ok(work_ids)
+    Ok((title, work_ids))
 }
 
 fn profile_work_ids(value: serde_json::Value, category: &str) -> Result<Vec<u64>> {
@@ -230,7 +244,22 @@ pub(crate) fn pixivision_page(
         })
         .transpose()?;
 
+    let title = document
+        .select(&Selector::parse("h1.am__title, article h1").unwrap())
+        .next()
+        .map(|el| el.text().collect::<String>().trim().to_owned())
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            document
+                .select(&Selector::parse(r#"meta[property="og:title"][content]"#).unwrap())
+                .next()?
+                .attr("content")
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+        });
     Ok(PixivisionPage {
+        title,
         work_ids,
         next_page,
     })
@@ -245,7 +274,10 @@ mod tests {
         let response = r#"{
             "error": false,
             "message": "",
-            "body": {"data":{"detail":{"tiles":[
+            "body": {"thumbnails":{"collection":[
+                {"id":"100","title":"另一合集"},
+                {"id":"101","title":"春の風景"}
+            ]},"data":{"detail":{"tiles":[
                 {"layout":{"position":{"x":0,"y":0}},"status":"Active","type":"Work","workType":"illust","workId":"101092995"},
                 {"layout":{"position":{"x":0,"y":12}},"status":"Active","type":"Work","workType":"illust","workId":"126740576"},
                 {"layout":{"position":{"x":2,"y":6}},"status":"Active","type":"Work","workType":"illust","workId":"124619883"},
@@ -259,8 +291,11 @@ mod tests {
         }"#;
 
         assert_eq!(
-            collection_work_ids(response).unwrap(),
-            vec![101092995, 124619883, 126740576, 120906610, 129438870]
+            collection(response, "101").unwrap(),
+            (
+                Some("春の風景".to_owned()),
+                vec![101092995, 124619883, 126740576, 120906610, 129438870]
+            )
         );
     }
 
@@ -277,6 +312,7 @@ mod tests {
     #[test]
     fn pixivision_scopes_real_article_body_and_follows_its_pager() {
         let html = r#"
+            <h1 class="am__title">春の<span>花 &amp; 風</span></h1>
             <div class="_feature-article-body__pixiv_illust">
               <div class="am__work__title"><a href="https://www.pixiv.net/artworks/999">outside</a></div>
             </div>
@@ -299,6 +335,7 @@ mod tests {
         "#;
         let url = Url::parse("https://www.pixivision.net/ja/a/8200").unwrap();
         let page = pixivision_page(html, &url, "ja", 8200, 1).unwrap();
+        assert_eq!(page.title.as_deref(), Some("春の花 & 風"));
         assert_eq!(page.work_ids, vec![101162440]);
         assert_eq!(page.next_page, Some(2));
     }

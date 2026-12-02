@@ -118,7 +118,7 @@ async fn danbooru_pool_batches_bound_video_scans_and_resume_in_pool_order() {
     Mock::given(method("GET"))
         .and(path("/pools/9.json"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": 9, "post_count": post_ids.len(), "post_ids": post_ids,
+            "id": 9, "name": "Summer sketches", "post_count": post_ids.len(), "post_ids": post_ids,
         })))
         .expect(1)
         .mount(&server)
@@ -154,7 +154,7 @@ async fn danbooru_pool_batches_bound_video_scans_and_resume_in_pool_order() {
             .mount(&server)
             .await;
     }
-    let (images, cursor) = pool_image_batch(&registry, "danbooru", 9, None, 3)
+    let (images, cursor, _) = pool_image_batch(&registry, "danbooru", 9, None, 3)
         .await
         .unwrap();
     assert_eq!(
@@ -185,15 +185,16 @@ async fn danbooru_pool_batches_bound_video_scans_and_resume_in_pool_order() {
             .mount(&server)
             .await;
     }
-    let (images, cursor) = pool_image_batch(&registry, "danbooru", 9, Some(cursor.unwrap()), 1)
+    let (images, cursor, _) = pool_image_batch(&registry, "danbooru", 9, Some(cursor.unwrap()), 1)
         .await
         .unwrap();
     assert_eq!(images, [("70.avif".to_owned(), third_url.to_owned())]);
     let saved_cursor = serde_json::to_string(&cursor.unwrap()).unwrap();
     let cursor = serde_json::from_str(&saved_cursor).unwrap();
-    let (images, cursor) = pool_image_batch(&registry, "danbooru", 9, Some(cursor), 1)
+    let (images, cursor, title) = pool_image_batch(&registry, "danbooru", 9, Some(cursor), 1)
         .await
         .unwrap();
+    assert_eq!(title, "Summer sketches");
     assert_eq!(images, [("9.webp".to_owned(), tail_url.to_owned())]);
     assert!(cursor.is_none());
 }
@@ -214,7 +215,7 @@ async fn moebooru_pool_batches_bound_page_scans_and_resume_buffered_images() {
         .and(query_param("id", "9"))
         .and(query_param("page", "1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": 9, "post_count": 12, "posts": [
+            "id": 9, "name": null, "post_count": 12, "posts": [
                 {"id": 12, "file_url": jpeg_url},
                 {"id": 10, "file_url": "https://media.invalid/movie.webm"},
                 {"id": 11, "file_url": gif_url},
@@ -224,9 +225,10 @@ async fn moebooru_pool_batches_bound_page_scans_and_resume_buffered_images() {
         .expect(1)
         .mount(&server)
         .await;
-    let (images, cursor) = pool_image_batch(&registry, "moebooru", 9, None, 2)
+    let (images, cursor, title) = pool_image_batch(&registry, "moebooru", 9, None, 2)
         .await
         .unwrap();
+    assert_eq!(title, "Booru 图集");
     assert_eq!(
         images,
         [
@@ -236,7 +238,7 @@ async fn moebooru_pool_batches_bound_page_scans_and_resume_buffered_images() {
     );
     let saved_cursor = serde_json::to_string(&cursor.unwrap()).unwrap();
     let cursor = serde_json::from_str(&saved_cursor).unwrap();
-    let (images, cursor) = pool_image_batch(&registry, "moebooru", 9, Some(cursor), 1)
+    let (images, cursor, _) = pool_image_batch(&registry, "moebooru", 9, Some(cursor), 1)
         .await
         .unwrap();
     assert_eq!(images, [("9.bmp".to_owned(), bmp_url.to_owned())]);
@@ -253,7 +255,7 @@ async fn moebooru_pool_batches_bound_page_scans_and_resume_buffered_images() {
             .mount(&server)
             .await;
     }
-    let (images, cursor) = pool_image_batch(&registry, "moebooru", 9, Some(cursor.unwrap()), 1)
+    let (images, cursor, _) = pool_image_batch(&registry, "moebooru", 9, Some(cursor.unwrap()), 1)
         .await
         .unwrap();
     assert!(images.is_empty());
@@ -265,7 +267,7 @@ async fn moebooru_pool_batches_bound_page_scans_and_resume_buffered_images() {
         .and(query_param("id", "9"))
         .and(query_param("page", "7"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": 9, "post_count": 12, "posts": [
+            "id": 9, "name": "冬景", "post_count": 12, "posts": [
                 {"id": 21, "file_ext": "mp4"},
                 {"id": 20, "file_url": png_url},
                 {"id": 19, "file_url": webp_url},
@@ -274,14 +276,16 @@ async fn moebooru_pool_batches_bound_page_scans_and_resume_buffered_images() {
         .expect(1)
         .mount(&server)
         .await;
-    let (images, cursor) = pool_image_batch(&registry, "moebooru", 9, Some(cursor.unwrap()), 1)
+    let (images, cursor, _) = pool_image_batch(&registry, "moebooru", 9, Some(cursor.unwrap()), 1)
         .await
         .unwrap();
     assert_eq!(images, [("20.png".to_owned(), png_url.to_owned())]);
 
-    let (images, cursor) = pool_image_batch(&registry, "moebooru", 9, Some(cursor.unwrap()), 2)
-        .await
-        .unwrap();
+    let (images, cursor, title) =
+        pool_image_batch(&registry, "moebooru", 9, Some(cursor.unwrap()), 2)
+            .await
+            .unwrap();
+    assert_eq!(title, "冬景");
     assert_eq!(images, [("19.webp".to_owned(), webp_url.to_owned())]);
     assert!(cursor.is_none());
 }
