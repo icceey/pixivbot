@@ -8,10 +8,11 @@ use crate::db::{
     entities::{eh_download_queue, eh_gallery_jobs},
     repo::Repo,
 };
-use crate::scheduler::helpers::get_chat_if_should_notify;
+use crate::scheduler::helpers::{get_chat_if_should_notify, sleep_or_shutdown};
 use anyhow::{Context, Result};
 use eh_client::EhClient;
 use std::{collections::HashMap, sync::Arc};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, MissedTickBehavior};
 use tracing::{error, info, warn};
@@ -41,18 +42,23 @@ impl EhPublishWorker {
         }
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let idle_wait =
             tokio::time::Duration::from_secs(self.config.download_poll_interval_sec.max(10));
         loop {
-            if let Err(error) = self.tick().await {
+            if *shutdown.borrow() {
+                break;
+            }
+            if let Err(error) = self.tick(Some(&shutdown)).await {
                 error!("EhPublishWorker tick error: {:#}", error);
             }
-            tokio::time::sleep(idle_wait).await;
+            if sleep_or_shutdown(idle_wait, &mut shutdown).await {
+                break;
+            }
         }
     }
 
-    pub(super) async fn tick(&self) -> Result<()> {
+    pub(super) async fn tick(&self, shutdown: Option<&watch::Receiver<bool>>) -> Result<()> {
         let concurrency = self.config.publish_concurrency_clamped();
         let mut tasks = JoinSet::new();
         let mut claims = HashMap::new();
@@ -76,6 +82,9 @@ impl EhPublishWorker {
         let mut first_error = None;
 
         loop {
+            if shutdown.is_some_and(|rx| *rx.borrow()) {
+                no_more_claims = true;
+            }
             while tasks.len() < concurrency && !no_more_claims {
                 match self
                     .repo

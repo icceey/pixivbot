@@ -16,6 +16,33 @@ use tracing::info;
 
 pub const INTER_SUBSCRIPTION_DELAY_MS: u64 = 2000;
 
+/// Wait until the shutdown signal becomes `true` (or its sender is dropped).
+pub(crate) async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+/// Sleep for `duration`, returning `true` if shutdown was signaled before the timer elapsed.
+pub(crate) async fn sleep_or_shutdown(
+    duration: std::time::Duration,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown) => true,
+        _ = tokio::time::sleep(duration) => false,
+    }
+}
+
 /// Result of processing a single illust push
 #[derive(Debug)]
 pub enum PushResult {

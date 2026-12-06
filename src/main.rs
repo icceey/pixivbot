@@ -7,27 +7,195 @@ mod pixiv;
 mod scheduler;
 mod utils;
 
+use crate::booru::BooruSiteRegistry;
+use crate::bot::notifier::{Notifier, ThrottledBot};
 use crate::config::Config;
+use crate::db::repo::Repo;
+use crate::pixiv::client::PixivClient;
 use anyhow::Result;
+use futures_util::future::join_all;
+use media_publish::{
+    ImageUploadProvider, ImageUploader, IpfS3PreviewRewriteConfig, TelegraphClient,
+    TelegraphPublisher,
+};
 use sea_orm_migration::MigratorTrait;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 use teloxide::requests::RequesterExt;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
+use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::time::ChronoLocal;
 use tracing_subscriber::{prelude::*, EnvFilter};
+
+/// Bounded drain window for cooperative shutdown (fits inside Docker's default 10s grace period).
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+
+type ManagedTask = (&'static str, JoinHandle<()>);
+
+struct TelegraphRuntime {
+    client: Option<Arc<TelegraphClient>>,
+    eh_image_uploader: Option<Arc<dyn ImageUploader>>,
+    eh_startup_abort_uploader: Option<Arc<dyn ImageUploader>>,
+    eh_rewrite_config: Option<IpfS3PreviewRewriteConfig>,
+    publisher: Option<TelegraphPublisher>,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Config::load()?;
+    let _log_guard = init_logging(&config)?;
 
-    let log_level = config.log_level();
+    info!("Starting PixivBot...");
+    info!("Logs are written to: {}", config.logging.dir);
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    spawn_shutdown_signal_listener(shutdown_tx);
+
+    let db = db::establish_connection(&config.database.url).await?;
+    info!("Database connection established");
+    migration::Migrator::up(&db, None).await?;
+    info!("✅ Database migrations completed");
+
+    let repo = Arc::new(Repo::new(db));
+    repo.ping().await?;
+    info!("✅ Database ping successful");
+
+    let mut pixiv_client = PixivClient::new(config.pixiv.clone())?;
+    pixiv_client.login().await?;
+    info!("✅ Pixiv client initialized");
+
+    let cache_manager = cache::FileCacheManager::new(
+        &config.scheduler.cache_dir,
+        config.scheduler.cache_retention_days,
+    );
+    info!(
+        "✅ Cache manager initialized (retention: {} days)",
+        config.scheduler.cache_retention_days
+    );
+
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
+        .build()?;
+    let downloader = Arc::new(pixiv::downloader::Downloader::new(
+        http_client,
+        cache_manager,
+    ));
+    info!("✅ Downloader initialized");
+    info!("PixivBot initialization complete");
+
+    if *shutdown_rx.borrow() {
+        info!("Shutdown requested during startup, exiting...");
+        return Ok(());
+    }
+
+    let bot = build_telegram_bot(&config)?;
+    let notifier = Notifier::new(bot.clone(), downloader.clone());
+    let booru_registry = BooruSiteRegistry::from_configs(&config.booru.sites);
+    let eh_client = init_eh_client(&config);
+    let telegraph = init_telegraph_and_uploader(&config, eh_client.is_some()).await?;
+
+    if eh_client.is_some() {
+        recover_eh_startup_state(&config, &repo, &telegraph).await;
+    }
+
+    if *shutdown_rx.borrow() {
+        info!("Shutdown requested during startup, exiting...");
+        return Ok(());
+    }
+
+    let collection_wakeup = Arc::new(tokio::sync::Notify::new());
+    let has_telegraph = telegraph.publisher.is_some();
+    let collection_engine = scheduler::CollectionEngine::new(scheduler::CollectionEngineConfig {
+        repo: Arc::clone(&repo),
+        bot: bot.clone(),
+        pixiv_client: pixiv_client.clone(),
+        downloader,
+        booru_registry: Arc::clone(&booru_registry),
+        telegraph: telegraph.publisher.clone(),
+        max_retry_count: config.collection_max_retry_count(),
+        wakeup: Arc::clone(&collection_wakeup),
+    });
+    collection_engine.recover().await?;
+
+    let mut tasks = Vec::new();
+    if !*shutdown_rx.borrow() {
+        spawn_pixiv_and_booru_engines(
+            &config,
+            &repo,
+            &pixiv_client,
+            &notifier,
+            &booru_registry,
+            &shutdown_rx,
+            &mut tasks,
+        );
+        if let Some(ref client) = eh_client {
+            spawn_eh_workers(
+                &config,
+                &repo,
+                &notifier,
+                client,
+                &telegraph,
+                &shutdown_rx,
+                &mut tasks,
+            );
+        }
+
+        let collection_shutdown = shutdown_rx.clone();
+        tasks.push((
+            "collection_engine",
+            tokio::spawn(async move {
+                collection_engine.run(collection_shutdown).await;
+            }),
+        ));
+        info!("✅ Collection export engine initialized");
+
+        info!("🤖 Starting Telegram Bot...");
+        let bot_handler = bot::BotHandler::new(bot::BotHandlerConfig {
+            repo: Arc::clone(&repo),
+            pixiv_client,
+            notifier,
+            default_sensitive_tags: config.content.sensitive_tags.clone(),
+            owner_id: config.telegram.owner_id,
+            is_public_mode: config.telegram.bot_mode.is_public(),
+            image_size: config.content.image_size.to_pixiv_image_size(),
+            download_original_threshold: config.content.download_threshold(),
+            require_mention_in_group: config.telegram.require_mention_in_group,
+            cache_dir: config.scheduler.cache_dir.clone(),
+            log_dir: config.logging.dir.clone(),
+            booru_registry,
+            eh_client,
+            eh_config: Arc::new(config.ehentai.clone()),
+            has_telegraph,
+            collection_wakeup,
+        });
+        let bot_shutdown = shutdown_rx.clone();
+        tasks.push((
+            "telegram_bot",
+            tokio::spawn(async move {
+                if let Err(e) = bot::run(bot, bot_handler, bot_shutdown).await {
+                    error!("Bot error: {:#}", e);
+                }
+            }),
+        ));
+    }
+
+    scheduler::wait_for_shutdown(&mut shutdown_rx).await;
+    info!("Shutting down gracefully...");
+    shutdown_tasks(tasks).await;
+    info!("✅ Shutdown complete");
+    Ok(())
+}
+
+fn init_logging(config: &Config) -> Result<WorkerGuard> {
     let log_dir = &config.logging.dir;
-
     std::fs::create_dir_all(log_dir)?;
 
-    // Setup file appender (single file, no rotation)
     let file_appender = tracing_appender::rolling::never(log_dir, "pixivbot.log");
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
-
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
     let local_timer = ChronoLocal::rfc_3339();
 
     let stdout_layer = tracing_subscriber::fmt::layer()
@@ -35,17 +203,15 @@ async fn main() -> Result<()> {
         .with_file(true)
         .with_target(false)
         .with_timer(local_timer.clone());
-
     let file_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_timer(local_timer)
         .with_writer(non_blocking);
-
     let filter_layer = EnvFilter::from_default_env()
-        .add_directive(log_level.into())
-        .add_directive("sqlx=warn".parse().unwrap())
-        .add_directive("sea_orm=warn".parse().unwrap())
-        .add_directive("hyper_util=warn".parse().unwrap());
+        .add_directive(config.log_level().into())
+        .add_directive("sqlx=warn".parse().expect("valid directive"))
+        .add_directive("sea_orm=warn".parse().expect("valid directive"))
+        .add_directive("hyper_util=warn".parse().expect("valid directive"));
 
     tracing_subscriber::registry()
         .with(filter_layer)
@@ -53,53 +219,73 @@ async fn main() -> Result<()> {
         .with(file_layer)
         .init();
 
-    info!("Starting PixivBot...");
-    info!("Logs are written to: {}", log_dir);
+    Ok(guard)
+}
 
-    // Connect to database
-    let db = db::establish_connection(&config.database.url).await?;
-    info!("Database connection established");
+fn spawn_shutdown_signal_listener(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        res = tokio::signal::ctrl_c() => {
+                            if let Err(e) = res {
+                                error!(
+                                    "Failed to listen for Ctrl+C, waiting for SIGTERM only: {:#}",
+                                    e
+                                );
+                                if sigterm.recv().await.is_none() {
+                                    error!("SIGTERM stream ended unexpectedly");
+                                    std::future::pending::<()>().await;
+                                }
+                                info!("Received SIGTERM, shutting down...");
+                            } else {
+                                info!("Received SIGINT (Ctrl+C), shutting down...");
+                            }
+                        }
+                        res = sigterm.recv() => {
+                            if res.is_none() {
+                                error!("SIGTERM stream ended unexpectedly, waiting for Ctrl+C");
+                                if let Err(e) = tokio::signal::ctrl_c().await {
+                                    error!("Failed to listen for Ctrl+C: {:#}", e);
+                                    std::future::pending::<()>().await;
+                                }
+                                info!("Received SIGINT (Ctrl+C), shutting down...");
+                            } else {
+                                info!("Received SIGTERM, shutting down...");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to install SIGTERM handler, falling back to Ctrl+C only: {:#}",
+                        e
+                    );
+                    if let Err(e) = tokio::signal::ctrl_c().await {
+                        error!("Failed to listen for Ctrl+C: {:#}", e);
+                        std::future::pending::<()>().await;
+                    }
+                    info!("Received SIGINT (Ctrl+C), shutting down...");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                error!("Failed to listen for Ctrl+C: {:#}", e);
+                std::future::pending::<()>().await;
+            }
+            info!("Received Ctrl+C, shutting down...");
+        }
+        let _ = shutdown_tx.send(true);
+    });
+}
 
-    // Run migrations
-    migration::Migrator::up(&db, None).await?;
-    info!("✅ Database migrations completed");
-
-    let repo = std::sync::Arc::new(db::repo::Repo::new(db.clone()));
-
-    repo.ping().await?;
-    info!("✅ Database ping successful");
-
-    // Initialize Pixiv Client
-    let mut pixiv_client = pixiv::client::PixivClient::new(config.pixiv.clone())?;
-    pixiv_client.login().await?;
-    info!("✅ Pixiv client initialized");
-
-    // Initialize cache manager (starts background cleanup task)
-    let cache_dir = &config.scheduler.cache_dir;
-    let cache_retention_days = config.scheduler.cache_retention_days;
-    let cache_manager = cache::FileCacheManager::new(cache_dir, cache_retention_days);
-    info!(
-        "✅ Cache manager initialized (retention: {} days)",
-        cache_retention_days
-    );
-
-    // Initialize Downloader (use reqwest client)
-    let http_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
-        .build()?;
-    let downloader = std::sync::Arc::new(pixiv::downloader::Downloader::new(
-        http_client,
-        cache_manager,
-    ));
-    info!("✅ Downloader initialized");
-
-    info!("PixivBot initialization complete");
-
-    // Initialize Telegram Bot with automatic rate limiting
+fn build_telegram_bot(config: &Config) -> Result<ThrottledBot> {
     let mut bot = teloxide::Bot::new(config.telegram.bot_token.clone());
-
-    // Set custom API URL if configured
     if let Some(api_url) = &config.telegram.api_url {
         match url::Url::parse(api_url) {
             Ok(parsed_url) => {
@@ -112,147 +298,63 @@ async fn main() -> Result<()> {
             }
         }
     }
-
     let bot = bot.throttle(teloxide::adaptors::throttle::Limits::default());
     info!("✅ Telegram bot initialized with automatic rate limiting");
+    Ok(bot)
+}
 
-    // Initialize Notifier
-    let notifier = bot::notifier::Notifier::new(bot.clone(), downloader.clone());
-
-    // Initialize author engine
-    let scheduler_config = config.scheduler.clone();
-    let image_size = config.content.image_size.to_pixiv_image_size();
-    let author_engine = scheduler::AuthorEngine::new(
-        repo.clone(),
-        pixiv_client.clone(),
-        notifier.clone(),
-        scheduler_config.tick_interval_sec,
-        scheduler_config.min_task_interval_sec,
-        scheduler_config.max_task_interval_sec,
-        scheduler_config.max_retry_count,
-        image_size,
-    );
-
-    // Initialize ranking engine
-    let ranking_engine = scheduler::RankingEngine::new(
-        repo.clone(),
-        pixiv_client.clone(),
-        notifier.clone(),
-        scheduler_config.ranking_execution_time.clone(),
-        image_size,
-    );
-
-    // Initialize tag ranking engine
-    let pixiv_tag_engine = scheduler::PixivTagEngine::new(
-        repo.clone(),
-        pixiv_client.clone(),
-        notifier.clone(),
-        &scheduler_config,
-        image_size,
-    );
-
-    // Initialize name update engine
-    let name_update_engine = scheduler::NameUpdateEngine::new(
-        repo.clone(),
-        pixiv_client.clone(),
-        scheduler_config.author_name_update_time.clone(),
-    );
-
-    info!("✅ Author, Ranking, Pixiv Tag, and Name Update engines initialized");
-
-    // Spawn all engines in background
-    let author_engine_handle = tokio::spawn(async move {
-        author_engine.run().await;
-    });
-
-    let ranking_engine_handle = tokio::spawn(async move {
-        ranking_engine.run().await;
-    });
-
-    let name_update_engine_handle = tokio::spawn(async move {
-        name_update_engine.run().await;
-    });
-
-    let pixiv_tag_engine_handle = tokio::spawn(async move {
-        pixiv_tag_engine.run().await;
-    });
-
-    let booru_registry = booru::BooruSiteRegistry::from_configs(&config.booru.sites);
-
-    let booru_engine_handle = if !booru_registry.is_empty() {
-        let booru_engine = scheduler::BooruEngine::new(
-            repo.clone(),
-            notifier.clone(),
-            scheduler_config.tick_interval_sec,
-            scheduler_config.max_retry_count,
-            booru_registry.clone(),
-            std::sync::Arc::new(config.booru.clone()),
-        );
-        info!(
-            "✅ Booru engine initialized with {} site(s)",
-            booru_registry.len()
-        );
-        Some(tokio::spawn(async move {
-            booru_engine.run().await;
-        }))
-    } else {
-        info!("No booru sites configured, skipping booru engine");
-        None
-    };
-
-    // Initialize E-Hentai client and engines
-    let eh_client: Option<std::sync::Arc<eh_client::EhClient>> = if config.ehentai.is_enabled() {
-        if config.ehentai.site == "exhentai" && !config.ehentai.is_exhentai_ready() {
-            tracing::warn!(
-                "ExHentai enabled but missing required cookies (ipb_member_id, ipb_pass_hash, \
-                 igneous). EH feature disabled."
-            );
-            None
-        } else {
-            let site = &config.ehentai.site;
-            let base_url = if site == "exhentai" {
-                "https://exhentai.org"
-            } else {
-                "https://e-hentai.org"
-            };
-            let api_url = "https://api.e-hentai.org/api.php";
-            let cookies = config.ehentai.to_cookies();
-
-            match eh_client::EhClient::new(base_url, api_url, cookies) {
-                Ok(client) => {
-                    info!(
-                        "✅ E-Hentai client initialized (site: {})",
-                        config.ehentai.site
-                    );
-                    Some(std::sync::Arc::new(client))
-                }
-                Err(e) => {
-                    error!("Failed to initialize EH client: {:#}", e);
-                    None
-                }
-            }
-        }
-    } else {
+fn init_eh_client(config: &Config) -> Option<Arc<eh_client::EhClient>> {
+    if !config.ehentai.is_enabled() {
         info!("E-Hentai not configured, skipping EH engines");
-        None
-    };
+        return None;
+    }
+    if config.ehentai.site == "exhentai" && !config.ehentai.is_exhentai_ready() {
+        warn!(
+            "ExHentai enabled but missing required cookies (ipb_member_id, ipb_pass_hash, \
+             igneous). EH feature disabled."
+        );
+        return None;
+    }
 
-    let telegraph_client = if let Some(token) = config.telegraph_access_token() {
+    let base_url = if config.ehentai.site == "exhentai" {
+        "https://exhentai.org"
+    } else {
+        "https://e-hentai.org"
+    };
+    let api_url = "https://api.e-hentai.org/api.php";
+    let cookies = config.ehentai.to_cookies();
+
+    match eh_client::EhClient::new(base_url, api_url, cookies) {
+        Ok(client) => {
+            info!(
+                "✅ E-Hentai client initialized (site: {})",
+                config.ehentai.site
+            );
+            Some(Arc::new(client))
+        }
+        Err(e) => {
+            error!("Failed to initialize EH client: {:#}", e);
+            None
+        }
+    }
+}
+
+async fn init_telegraph_and_uploader(
+    config: &Config,
+    eh_enabled: bool,
+) -> Result<TelegraphRuntime> {
+    let client = if let Some(token) = config.telegraph_access_token() {
         if config.uses_legacy_eh_telegraph_token() {
             warn!(
                 "Using legacy ehentai.telegraph_access_token; consider moving it to [telegraph].access_token"
             );
         }
-        Some(std::sync::Arc::new(media_publish::TelegraphClient::new(
-            token.to_string(),
-        )))
+        Some(Arc::new(TelegraphClient::new(token.to_string())))
     } else if config.should_auto_create_telegraph_account() {
-        match media_publish::TelegraphClient::create_account("PixivBot", Some("PixivBot"), None)
-            .await
-        {
+        match TelegraphClient::create_account("PixivBot", Some("PixivBot"), None).await {
             Ok(client) => {
                 info!("✅ Telegraph account auto-created for this process");
-                Some(std::sync::Arc::new(client))
+                Some(Arc::new(client))
             }
             Err(e) => {
                 warn!(
@@ -265,19 +367,17 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let eh_telegraph_rewrite_config = config.image_upload.ipfs3_preview_rewrite_config();
-    let eh_telegraph_rewrite_enabled =
-        telegraph_client.is_some() && eh_telegraph_rewrite_config.is_some();
+
+    let eh_rewrite_config = config.image_upload.ipfs3_preview_rewrite_config();
+    let is_multipart_provider = matches!(
+        config.image_upload.provider,
+        ImageUploadProvider::S3 | ImageUploadProvider::IpfS3
+    );
 
     // The provider Abort capability must exist before startup takes ownership
     // of orphaned or durable cleanup generations.
-    let needs_eh_image_uploader = eh_client.is_some()
-        && (telegraph_client.is_some()
-            || matches!(
-                config.image_upload.provider,
-                media_publish::ImageUploadProvider::S3 | media_publish::ImageUploadProvider::IpfS3
-            ));
-    let image_uploader = if telegraph_client.is_some() || needs_eh_image_uploader {
+    let needs_eh_image_uploader = eh_enabled && (client.is_some() || is_multipart_provider);
+    let image_uploader = if client.is_some() || needs_eh_image_uploader {
         Some(config.image_upload.build_uploader().await?)
     } else {
         None
@@ -287,311 +387,334 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let telegraph_for_bot =
-        telegraph_client
-            .as_ref()
-            .zip(image_uploader.as_ref())
-            .map(|(client, uploader)| {
-                media_publish::TelegraphPublisher::new(
-                    std::sync::Arc::clone(client),
-                    std::sync::Arc::clone(uploader),
-                )
-            });
-    let eh_startup_abort_uploader = if matches!(
-        config.image_upload.provider,
-        media_publish::ImageUploadProvider::S3 | media_publish::ImageUploadProvider::IpfS3
-    ) {
+    let publisher = client
+        .as_ref()
+        .zip(image_uploader.as_ref())
+        .map(|(c, u)| TelegraphPublisher::new(Arc::clone(c), Arc::clone(u)));
+    let eh_startup_abort_uploader = if is_multipart_provider {
         eh_image_uploader.clone()
     } else {
         None
     };
-    let eh_cache_dir = std::path::PathBuf::from(&config.scheduler.cache_dir);
 
-    // Startup ownership order is strict: recover durable claims, preserve every
-    // persisted job family during orphan cleanup, drain due cleanup, then make
-    // configuration-specific state changes before spawning workers.
-    if eh_client.is_some() {
+    Ok(TelegraphRuntime {
+        client,
+        eh_image_uploader,
+        eh_startup_abort_uploader,
+        eh_rewrite_config,
+        publisher,
+    })
+}
+
+/// Startup ownership order is strict: recover durable claims, preserve every
+/// persisted job family during orphan cleanup, drain due cleanup, then make
+/// configuration-specific state changes before spawning workers.
+async fn recover_eh_startup_state(config: &Config, repo: &Repo, telegraph: &TelegraphRuntime) {
+    let eh_cache_dir = Path::new(&config.scheduler.cache_dir).join("eh_cache");
+    let abort_uploader = telegraph.eh_startup_abort_uploader.as_deref();
+    if let Err(e) = repo
+        .reset_stale_eh_shared_work(
+            config.ehentai.background_download_stale_sec,
+            config.ehentai.background_download_stale_sec as i64,
+        )
+        .await
+    {
+        warn!("Failed to reset stale shared EH work: {:#}", e);
+    }
+    if let Err(e) = repo
+        .reconcile_eh_shared_job_liveness(config.ehentai.send_archive)
+        .await
+    {
+        warn!("Failed to reconcile shared EH job liveness: {:#}", e);
+    }
+    if let Err(e) = repo
+        .handoff_legacy_eh_archive_artifacts(&eh_cache_dir)
+        .await
+    {
+        warn!("Failed to hand off legacy EH archive families: {:#}", e);
+    }
+    if let Err(e) = repo
+        .cleanup_eh_cache_orphans(&eh_cache_dir, abort_uploader, config.ehentai.send_archive)
+        .await
+    {
+        warn!(
+            "Failed to cleanup orphaned shared EH cache families: {:#}",
+            e
+        );
+    }
+    if let Err(e) = scheduler::drain_eh_job_cleanup_maintenance(
+        repo,
+        abort_uploader,
+        config.ehentai.download_poll_interval_sec.max(10) as i64,
+        config.ehentai.send_archive,
+    )
+    .await
+    {
+        warn!("Failed to drain shared EH artifact cleanup: {:#}", e);
+    }
+    if !config.ehentai.background_download_enabled {
         if let Err(e) = repo
-            .reset_stale_eh_shared_work(
-                config.ehentai.background_download_stale_sec,
-                config.ehentai.background_download_stale_sec as i64,
-            )
+            .release_eh_job_background_downloads_to_main_queue()
             .await
         {
-            tracing::warn!("Failed to reset stale shared EH work: {:#}", e);
-        }
-        if let Err(e) = repo
-            .reconcile_eh_shared_job_liveness(config.ehentai.send_archive)
-            .await
-        {
-            tracing::warn!("Failed to reconcile shared EH job liveness: {:#}", e);
-        }
-        if let Err(e) = repo
-            .handoff_legacy_eh_archive_artifacts(&eh_cache_dir.join("eh_cache"))
-            .await
-        {
-            tracing::warn!("Failed to hand off legacy EH archive families: {:#}", e);
-        }
-        if let Err(e) = repo
-            .cleanup_eh_cache_orphans(
-                &eh_cache_dir.join("eh_cache"),
-                eh_startup_abort_uploader.as_deref(),
-                config.ehentai.send_archive,
-            )
-            .await
-        {
-            tracing::warn!(
-                "Failed to cleanup orphaned shared EH cache families: {:#}",
+            warn!(
+                "Failed to release shared EH background downloads to main queue: {:#}",
                 e
             );
         }
-        if let Err(e) = scheduler::drain_eh_job_cleanup_maintenance(
-            repo.as_ref(),
-            eh_startup_abort_uploader.as_deref(),
-            config.ehentai.download_poll_interval_sec.max(10) as i64,
-            config.ehentai.send_archive,
-        )
-        .await
-        {
-            tracing::warn!("Failed to drain shared EH artifact cleanup: {:#}", e);
-        }
-        if !config.ehentai.background_download_enabled {
-            if let Err(e) = repo
-                .release_eh_job_background_downloads_to_main_queue()
-                .await
-            {
-                tracing::warn!(
-                    "Failed to release shared EH background downloads to main queue: {:#}",
-                    e
-                );
-            }
-        }
-        if telegraph_client.is_none() {
-            match repo.disable_eh_telegraph_for_unuploaded_jobs().await {
-                Ok(count) if count > 0 => warn!(
-                    "Disabled Telegraph upload requirement for {} shared EH jobs because no telegraph token is configured",
-                    count
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!(
-                    "Failed to disable unclaimed shared EH Telegraph jobs without token: {:#}",
-                    e
-                ),
-            }
+    }
+    if telegraph.client.is_none() {
+        match repo.disable_eh_telegraph_for_unuploaded_jobs().await {
+            Ok(count) if count > 0 => warn!(
+                "Disabled Telegraph upload requirement for {} shared EH jobs because no telegraph token is configured",
+                count
+            ),
+            Ok(_) => {}
+            Err(e) => warn!(
+                "Failed to disable unclaimed shared EH Telegraph jobs without token: {:#}",
+                e
+            ),
         }
     }
+}
 
-    let eh_engine_handle = if let Some(ref eh_client) = eh_client {
-        let eh_engine = scheduler::EhEngine::new(
-            repo.clone(),
-            std::sync::Arc::clone(eh_client),
-            std::sync::Arc::new(config.ehentai.clone()),
-            telegraph_client.is_some(),
-            scheduler_config.tick_interval_sec,
-        );
-        info!("✅ E-Hentai engine initialized");
-        Some(tokio::spawn(async move {
-            eh_engine.run().await;
-        }))
-    } else {
-        None
-    };
+fn spawn_pixiv_and_booru_engines(
+    config: &Config,
+    repo: &Arc<Repo>,
+    pixiv_client: &PixivClient,
+    notifier: &Notifier,
+    booru_registry: &Arc<BooruSiteRegistry>,
+    shutdown_rx: &watch::Receiver<bool>,
+    tasks: &mut Vec<ManagedTask>,
+) {
+    let scheduler_config = &config.scheduler;
+    let image_size = config.content.image_size.to_pixiv_image_size();
 
-    let eh_download_worker_handle = if let Some(ref eh_client) = eh_client {
-        let worker = scheduler::EhDownloadWorker::new(
-            repo.clone(),
-            std::sync::Arc::clone(eh_client),
-            std::sync::Arc::new(config.ehentai.clone()),
-            eh_cache_dir.clone(),
-            scheduler::EhDownloadQueue::Main,
-            eh_startup_abort_uploader.clone(),
-        );
-        info!("✅ E-Hentai download worker initialized");
-        Some(tokio::spawn(async move { worker.run().await }))
-    } else {
-        None
-    };
-
-    let eh_background_download_worker_handle = if let Some(ref eh_client) = eh_client {
-        if config.ehentai.background_download_enabled {
-            let worker = scheduler::EhDownloadWorker::new(
-                repo.clone(),
-                std::sync::Arc::clone(eh_client),
-                std::sync::Arc::new(config.ehentai.clone()),
-                eh_cache_dir.clone(),
-                scheduler::EhDownloadQueue::Background,
-                None,
-            );
-            info!("✅ E-Hentai background download worker initialized");
-            Some(tokio::spawn(async move { worker.run().await }))
-        } else {
-            info!("E-Hentai background download worker disabled");
-            None
-        }
-    } else {
-        None
-    };
-
-    let eh_upload_worker_handle = if eh_client.is_some() {
-        if let (Some(telegraph), Some(image_uploader)) =
-            (telegraph_client.as_ref(), eh_image_uploader.as_ref())
-        {
-            let worker = scheduler::EhUploadWorker::new(
-                repo.clone(),
-                notifier.clone(),
-                std::sync::Arc::clone(telegraph),
-                std::sync::Arc::clone(image_uploader),
-                eh_startup_abort_uploader.clone(),
-                eh_telegraph_rewrite_config.clone(),
-                std::sync::Arc::new(config.ehentai.clone()),
-            );
-            info!("✅ E-Hentai upload worker initialized");
-            Some(tokio::spawn(async move { worker.run().await }))
-        } else {
-            info!("E-Hentai upload worker disabled (no telegraph token)");
-            None
-        }
-    } else {
-        None
-    };
-
-    let eh_publish_worker_handle = if let Some(ref eh_client) = eh_client {
-        let worker = scheduler::EhPublishWorker::new(
-            repo.clone(),
-            notifier.clone(),
-            std::sync::Arc::clone(eh_client),
-            if eh_telegraph_rewrite_enabled {
-                eh_telegraph_rewrite_config
-                    .as_ref()
-                    .map(|rewrite| rewrite.delay_sec)
-            } else {
-                None
-            },
-            std::sync::Arc::new(config.ehentai.clone()),
-        );
-        info!("✅ E-Hentai publish worker initialized");
-        Some(tokio::spawn(async move { worker.run().await }))
-    } else {
-        None
-    };
-
-    let eh_telegraph_rewrite_worker_handle = if eh_client.is_some() {
-        if eh_telegraph_rewrite_enabled {
-            if let Some(ref telegraph) = telegraph_client {
-                let worker = scheduler::EhTelegraphRewriteWorker::new(
-                    repo.clone(),
-                    std::sync::Arc::clone(telegraph),
-                    config.ehentai.send_archive,
-                    std::sync::Arc::new(config.ehentai.clone()),
-                );
-                info!("✅ E-Hentai Telegraph rewrite worker initialized");
-                Some(tokio::spawn(async move { worker.run().await }))
-            } else {
-                None
-            }
-        } else {
-            info!("E-Hentai Telegraph rewrite worker disabled (no preview gateway rewrite config)");
-            None
-        }
-    } else {
-        None
-    };
-
-    // Single Ctrl+C shutdown signal shared with the Telegram dispatcher.
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            error!("Failed to listen for Ctrl+C: {:#}", e);
-            return;
-        }
-        info!("Received Ctrl+C, shutting down...");
-        let _ = shutdown_tx.send(true);
-    });
-
-    let collection_wakeup = std::sync::Arc::new(tokio::sync::Notify::new());
-    let has_telegraph = telegraph_for_bot.is_some();
-    let collection_engine = scheduler::CollectionEngine::new(scheduler::CollectionEngineConfig {
-        repo: repo.clone(),
-        bot: bot.clone(),
-        pixiv_client: pixiv_client.clone(),
-        downloader: notifier.get_downloader().clone(),
-        booru_registry: booru_registry.clone(),
-        telegraph: telegraph_for_bot,
-        max_retry_count: config.collection_max_retry_count(),
-        wakeup: collection_wakeup.clone(),
-    });
-    collection_engine.recover().await?;
-    let collection_engine_handle = if !*shutdown_rx.borrow() {
-        info!("✅ Collection export engine initialized");
-        Some(tokio::spawn(async move {
-            collection_engine.run().await;
-        }))
-    } else {
-        None
-    };
-
-    info!("🤖 Starting Telegram Bot...");
-
-    let bot_handler = bot::BotHandler::new(bot::BotHandlerConfig {
-        repo: repo.clone(),
+    let author_engine = scheduler::AuthorEngine::new(scheduler::AuthorEngineConfig {
+        repo: Arc::clone(repo),
         pixiv_client: pixiv_client.clone(),
         notifier: notifier.clone(),
-        default_sensitive_tags: config.content.sensitive_tags.clone(),
-        owner_id: config.telegram.owner_id,
-        is_public_mode: config.telegram.bot_mode.is_public(),
-        image_size: config.content.image_size.to_pixiv_image_size(),
-        download_original_threshold: config.content.download_threshold(),
-        require_mention_in_group: config.telegram.require_mention_in_group,
-        cache_dir: config.scheduler.cache_dir.clone(),
-        log_dir: config.logging.dir.clone(),
-        booru_registry: booru_registry.clone(),
-        eh_client: eh_client.clone(),
-        eh_config: std::sync::Arc::new(config.ehentai.clone()),
-        has_telegraph,
-        collection_wakeup,
+        tick_interval_sec: scheduler_config.tick_interval_sec,
+        min_task_interval_sec: scheduler_config.min_task_interval_sec,
+        max_task_interval_sec: scheduler_config.max_task_interval_sec,
+        max_retry_count: scheduler_config.max_retry_count,
+        image_size,
     });
-    let bot_shutdown_rx = shutdown_rx.clone();
-    let mut bot_handle = tokio::spawn(async move {
-        if let Err(e) = bot::run(bot, bot_handler, bot_shutdown_rx).await {
-            error!("Bot error: {:#}", e);
-        }
-    });
+    let ranking_engine = scheduler::RankingEngine::new(
+        Arc::clone(repo),
+        pixiv_client.clone(),
+        notifier.clone(),
+        scheduler_config.ranking_execution_time.clone(),
+        image_size,
+    );
+    let pixiv_tag_engine = scheduler::PixivTagEngine::new(
+        Arc::clone(repo),
+        pixiv_client.clone(),
+        notifier.clone(),
+        scheduler_config,
+        image_size,
+    );
+    let name_update_engine = scheduler::NameUpdateEngine::new(
+        Arc::clone(repo),
+        pixiv_client.clone(),
+        scheduler_config.author_name_update_time.clone(),
+    );
+    info!("✅ Author, Ranking, Pixiv Tag, and Name Update engines initialized");
 
-    // Wait for shutdown signal
-    let _ = shutdown_rx.changed().await;
-    info!("Shutting down gracefully...");
+    let author_shutdown = shutdown_rx.clone();
+    tasks.push((
+        "author_engine",
+        tokio::spawn(async move { author_engine.run(author_shutdown).await }),
+    ));
+    let ranking_shutdown = shutdown_rx.clone();
+    tasks.push((
+        "ranking_engine",
+        tokio::spawn(async move { ranking_engine.run(ranking_shutdown).await }),
+    ));
+    let name_shutdown = shutdown_rx.clone();
+    tasks.push((
+        "name_update_engine",
+        tokio::spawn(async move { name_update_engine.run(name_shutdown).await }),
+    ));
+    let tag_shutdown = shutdown_rx.clone();
+    tasks.push((
+        "pixiv_tag_engine",
+        tokio::spawn(async move { pixiv_tag_engine.run(tag_shutdown).await }),
+    ));
 
-    // Stop background schedulers first so they do not claim new work while
-    // waiting for the Telegram dispatcher to drain.
-    author_engine_handle.abort();
-    ranking_engine_handle.abort();
-    pixiv_tag_engine_handle.abort();
-    name_update_engine_handle.abort();
-    for handle in [
-        collection_engine_handle,
-        booru_engine_handle,
-        eh_engine_handle,
-        eh_download_worker_handle,
-        eh_background_download_worker_handle,
-        eh_upload_worker_handle,
-        eh_publish_worker_handle,
-        eh_telegraph_rewrite_worker_handle,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        handle.abort();
+    if !booru_registry.is_empty() {
+        let booru_engine = scheduler::BooruEngine::new(
+            Arc::clone(repo),
+            notifier.clone(),
+            scheduler_config.tick_interval_sec,
+            scheduler_config.max_retry_count,
+            Arc::clone(booru_registry),
+            Arc::new(config.booru.clone()),
+        );
+        info!(
+            "✅ Booru engine initialized with {} site(s)",
+            booru_registry.len()
+        );
+        let booru_shutdown = shutdown_rx.clone();
+        tasks.push((
+            "booru_engine",
+            tokio::spawn(async move { booru_engine.run(booru_shutdown).await }),
+        ));
+    } else {
+        info!("No booru sites configured, skipping booru engine");
+    }
+}
+
+fn spawn_eh_workers(
+    config: &Config,
+    repo: &Arc<Repo>,
+    notifier: &Notifier,
+    eh_client: &Arc<eh_client::EhClient>,
+    telegraph: &TelegraphRuntime,
+    shutdown_rx: &watch::Receiver<bool>,
+    tasks: &mut Vec<ManagedTask>,
+) {
+    let eh_cache_dir = PathBuf::from(&config.scheduler.cache_dir);
+    let eh_config = Arc::new(config.ehentai.clone());
+    let rewrite_enabled = telegraph.client.is_some() && telegraph.eh_rewrite_config.is_some();
+
+    let eh_engine = scheduler::EhEngine::new(
+        Arc::clone(repo),
+        Arc::clone(eh_client),
+        Arc::clone(&eh_config),
+        telegraph.client.is_some(),
+        config.scheduler.tick_interval_sec,
+    );
+    info!("✅ E-Hentai engine initialized");
+    let rx = shutdown_rx.clone();
+    tasks.push((
+        "eh_engine",
+        tokio::spawn(async move { eh_engine.run(rx).await }),
+    ));
+
+    let download_worker = scheduler::EhDownloadWorker::new(
+        Arc::clone(repo),
+        Arc::clone(eh_client),
+        Arc::clone(&eh_config),
+        eh_cache_dir.clone(),
+        scheduler::EhDownloadQueue::Main,
+        telegraph.eh_startup_abort_uploader.clone(),
+    );
+    info!("✅ E-Hentai download worker initialized");
+    let rx = shutdown_rx.clone();
+    tasks.push((
+        "eh_download_worker",
+        tokio::spawn(async move { download_worker.run(rx).await }),
+    ));
+
+    if config.ehentai.background_download_enabled {
+        let worker = scheduler::EhDownloadWorker::new(
+            Arc::clone(repo),
+            Arc::clone(eh_client),
+            Arc::clone(&eh_config),
+            eh_cache_dir,
+            scheduler::EhDownloadQueue::Background,
+            None,
+        );
+        info!("✅ E-Hentai background download worker initialized");
+        let rx = shutdown_rx.clone();
+        tasks.push((
+            "eh_background_download_worker",
+            tokio::spawn(async move { worker.run(rx).await }),
+        ));
+    } else {
+        info!("E-Hentai background download worker disabled");
     }
 
-    // Give the Telegram dispatcher a brief window to shut down cleanly before aborting.
-    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut bot_handle)
+    if let (Some(tc), Some(uploader)) = (
+        telegraph.client.as_ref(),
+        telegraph.eh_image_uploader.as_ref(),
+    ) {
+        let worker = scheduler::EhUploadWorker::new(
+            Arc::clone(repo),
+            notifier.clone(),
+            Arc::clone(tc),
+            Arc::clone(uploader),
+            telegraph.eh_startup_abort_uploader.clone(),
+            telegraph.eh_rewrite_config.clone(),
+            Arc::clone(&eh_config),
+        );
+        info!("✅ E-Hentai upload worker initialized");
+        let rx = shutdown_rx.clone();
+        tasks.push((
+            "eh_upload_worker",
+            tokio::spawn(async move { worker.run(rx).await }),
+        ));
+    } else {
+        info!("E-Hentai upload worker disabled (no telegraph token)");
+    }
+
+    let publish_worker = scheduler::EhPublishWorker::new(
+        Arc::clone(repo),
+        notifier.clone(),
+        Arc::clone(eh_client),
+        if rewrite_enabled {
+            telegraph.eh_rewrite_config.as_ref().map(|r| r.delay_sec)
+        } else {
+            None
+        },
+        Arc::clone(&eh_config),
+    );
+    info!("✅ E-Hentai publish worker initialized");
+    let rx = shutdown_rx.clone();
+    tasks.push((
+        "eh_publish_worker",
+        tokio::spawn(async move { publish_worker.run(rx).await }),
+    ));
+
+    if rewrite_enabled {
+        if let Some(ref tc) = telegraph.client {
+            let worker = scheduler::EhTelegraphRewriteWorker::new(
+                Arc::clone(repo),
+                Arc::clone(tc),
+                config.ehentai.send_archive,
+                eh_config,
+            );
+            info!("✅ E-Hentai Telegraph rewrite worker initialized");
+            let rx = shutdown_rx.clone();
+            tasks.push((
+                "eh_telegraph_rewrite_worker",
+                tokio::spawn(async move { worker.run(rx).await }),
+            ));
+        }
+    } else {
+        info!("E-Hentai Telegraph rewrite worker disabled (no preview gateway rewrite config)");
+    }
+}
+
+async fn shutdown_tasks(mut tasks: Vec<ManagedTask>) {
+    if tasks.is_empty() {
+        return;
+    }
+
+    let wait_all = async {
+        let results = join_all(tasks.iter_mut().map(|(_, handle)| handle)).await;
+        for ((name, _), result) in tasks.iter().zip(results) {
+            if let Err(err) = result {
+                if !err.is_cancelled() {
+                    error!("Task '{}' exited with error: {:#}", name, err);
+                }
+            }
+        }
+    };
+
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, wait_all)
         .await
         .is_err()
     {
-        warn!("Telegram bot shutdown timed out, aborting task");
-        bot_handle.abort();
+        for (name, handle) in &tasks {
+            if !handle.is_finished() {
+                warn!(
+                    "Task '{}' timed out during graceful shutdown, aborting",
+                    name
+                );
+                handle.abort();
+            }
+        }
     }
-
-    info!("✅ Shutdown complete");
-    Ok(())
 }

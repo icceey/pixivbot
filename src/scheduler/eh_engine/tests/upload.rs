@@ -171,8 +171,8 @@ async fn two_telegraph_deliveries_upload_zip_and_create_page_once() {
         Some(60),
         config,
     );
-    publisher.tick().await.unwrap();
-    publisher.tick().await.unwrap();
+    publisher.tick(None).await.unwrap();
+    publisher.tick(None).await.unwrap();
     worker.tick().await.unwrap();
 
     for delivery in deliveries {
@@ -246,9 +246,10 @@ async fn upload_worker_defers_all_disabled_destinations_without_spending_quota_o
         Arc::new(make_config()),
     );
 
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            _ = worker.run() => panic!("upload worker stopped"),
+            _ = worker.run(shutdown_rx) => panic!("upload worker stopped"),
             _ = async {
                 page_created.wait_until_satisfied().await;
                 loop {
@@ -410,7 +411,7 @@ async fn terminal_upload_notifies_each_telegraph_chat_once_and_never_archive_onl
         None,
         config,
     )
-    .tick()
+    .tick(None)
     .await
     .unwrap();
     let archive_only = eh_download_queue::Entity::find_by_id(deliveries[2].id)
@@ -845,7 +846,7 @@ async fn missing_upload_zip_redownloads_once_and_preserves_shared_telegraph_deli
         None,
         config,
     )
-    .tick()
+    .tick(None)
     .await
     .unwrap();
 

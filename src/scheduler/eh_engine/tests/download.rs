@@ -143,8 +143,8 @@ async fn two_chats_share_one_download_purchase_artifact_and_completion() {
             None,
             config,
         );
-        publisher.tick().await.unwrap();
-        publisher.tick().await.unwrap();
+        publisher.tick(None).await.unwrap();
+        publisher.tick(None).await.unwrap();
         let sent = tg_server.received_requests().await.unwrap();
         for chat_id in [-100, -200] {
             assert_eq!(

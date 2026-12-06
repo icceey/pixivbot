@@ -336,7 +336,8 @@ async fn collection_worker_delivers_ordered_zip_batches_and_retries_telegraph_up
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].url.path(), "/botfake_token/SendMessage");
 
-    let worker = tokio::spawn(async move { engine.run().await });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(async move { engine.run(shutdown_rx).await });
     let first = timeout(DELIVERY_TIMEOUT, documents_rx.recv())
         .await
         .expect("worker did not send the first ZIP")
@@ -460,8 +461,11 @@ async fn collection_worker_delivers_ordered_zip_batches_and_retries_telegraph_up
     .expect("worker did not schedule a retry after the image host error");
     assert!(scheduled_retry > chrono::Utc::now().timestamp());
     assert!(job_status(&repo, job_id).await.is_none());
-    worker.abort();
-    assert!(worker.await.unwrap_err().is_cancelled());
+    let _ = shutdown_tx.send(true);
+    timeout(DELIVERY_TIMEOUT, worker)
+        .await
+        .expect("worker did not stop after shutdown while waiting for retry")
+        .unwrap();
 
     let (_handler, engine) = collection_harness(repo.clone(), bot.clone(), &base, cache.path());
     let retry_at = chrono::Utc::now().timestamp() + 2;
@@ -474,7 +478,8 @@ async fn collection_worker_delivers_ordered_zip_batches_and_retries_telegraph_up
         .await
         .unwrap();
     engine.recover().await.unwrap();
-    let worker = tokio::spawn(async move { engine.run().await });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(async move { engine.run(shutdown_rx).await });
     let retried_at = timeout(DELIVERY_TIMEOUT, retry_uploads_rx.recv())
         .await
         .expect("restarted worker did not wake up for the retry")
@@ -484,8 +489,11 @@ async fn collection_worker_delivers_ordered_zip_batches_and_retries_telegraph_up
         .await
         .expect("worker did not send the Telegraph homepage to the original chat");
     wait_for_job_status(&repo, telegraph_job, None).await;
-    worker.abort();
-    assert!(worker.await.unwrap_err().is_cancelled());
+    let _ = shutdown_tx.send(true);
+    timeout(DELIVERY_TIMEOUT, worker)
+        .await
+        .expect("worker did not stop after shutdown while idle")
+        .unwrap();
     assert!(
         documents_rx.try_recv().is_err(),
         "continuation sent a duplicate ZIP"
@@ -594,14 +602,18 @@ async fn collection_worker_does_not_retry_publication_errors() {
             .throttle(Limits::default());
         let cache = tempfile::tempdir().unwrap();
         let (_handler, engine) = collection_harness(repo.clone(), bot.clone(), &base, cache.path());
-        let worker = tokio::spawn(async move { engine.run().await });
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(async move { engine.run(shutdown_rx).await });
         timeout(DELIVERY_TIMEOUT, failure_notice.wait_until_satisfied())
             .await
             .unwrap_or_else(|_| {
                 panic!("worker did not report terminal failure (createPage failed: {fail_create_page})")
             });
         assert!(job_status(&repo, job_id).await.is_none());
-        worker.abort();
-        assert!(worker.await.unwrap_err().is_cancelled());
+        let _ = shutdown_tx.send(true);
+        timeout(DELIVERY_TIMEOUT, worker)
+            .await
+            .expect("worker did not stop after shutdown")
+            .unwrap();
     }
 }

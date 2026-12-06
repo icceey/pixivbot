@@ -7,7 +7,7 @@ use crate::db::repo::{
     Repo,
 };
 use crate::pixiv::{client::PixivClient, downloader::Downloader, PixivGallery};
-use crate::scheduler::get_chat_if_should_notify;
+use crate::scheduler::helpers::{get_chat_if_should_notify, sleep_or_shutdown, wait_for_shutdown};
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use media_publish::TelegraphPublisher;
@@ -18,6 +18,7 @@ use teloxide::{
     prelude::*,
     types::{InlineKeyboardButton, InlineKeyboardMarkup},
 };
+use tokio::sync::watch;
 use tracing::{error, warn};
 
 impl std::fmt::Display for CollectionRetryStage {
@@ -108,8 +109,11 @@ impl CollectionEngine {
         }
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             match self.repo.claim_collection_job().await {
                 Ok(Some(job)) => {
                     if let Err(e) = self.process_collection_batch(&job).await {
@@ -120,19 +124,31 @@ impl CollectionEngine {
                     Ok(Some(deadline)) => {
                         let delay = (deadline - chrono::Utc::now().timestamp()).max(0) as u64;
                         tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown) => break,
                             _ = tokio::time::sleep(Duration::from_secs(delay)) => (),
                             _ = self.wakeup.notified() => (),
                         }
                     }
-                    Ok(None) => self.wakeup.notified().await,
+                    Ok(None) => {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown) => break,
+                            _ = self.wakeup.notified() => (),
+                        }
+                    }
                     Err(e) => {
                         error!("Failed to read next collection retry deadline: {e:#}");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        if sleep_or_shutdown(Duration::from_secs(5), &mut shutdown).await {
+                            break;
+                        }
                     }
                 },
                 Err(e) => {
                     error!("Failed to claim a collection batch: {e:#}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if sleep_or_shutdown(Duration::from_secs(5), &mut shutdown).await {
+                        break;
+                    }
                 }
             }
         }
