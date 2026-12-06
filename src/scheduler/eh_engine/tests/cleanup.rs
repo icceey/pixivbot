@@ -27,8 +27,9 @@ async fn orphan_cleanup_retries_after_startup_failure_without_restart() {
     );
     // Pause only around the maintenance timer, not SQLite's connection setup
     // or filesystem I/O, which run on real threads.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::time::pause();
-    let worker = tokio::spawn(worker.run());
+    let worker = tokio::spawn(worker.run(shutdown_rx));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(60)).await;
     tokio::time::resume();
@@ -37,8 +38,11 @@ async fn orphan_cleanup_retries_after_startup_failure_without_restart() {
         uploader.cleanup_attempted.notified(),
     )
     .await;
-    worker.abort();
-    let _ = worker.await;
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("EhDownloadWorker must exit promptly after shutdown")
+        .unwrap();
     retried.expect("the running worker must retry a failed startup orphan cleanup");
     assert_eq!(uploader.cleanup_calls.lock().unwrap().len(), 2);
     assert!(artifacts.uploads_dir().join("archive.json").exists());

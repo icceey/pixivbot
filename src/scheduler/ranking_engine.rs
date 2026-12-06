@@ -4,7 +4,7 @@ use crate::db::types::{SubscriptionState, TaskType};
 use crate::pixiv::client::PixivClient;
 use crate::scheduler::helpers::{
     apply_subscription_tag_filter, get_chat_if_should_notify, ranking_subscription_state,
-    save_first_message_record, RankingContext, INTER_SUBSCRIPTION_DELAY_MS,
+    save_first_message_record, sleep_or_shutdown, RankingContext, INTER_SUBSCRIPTION_DELAY_MS,
 };
 use crate::utils::caption::{build_ranking_caption, build_ranking_title};
 use anyhow::{Context, Result};
@@ -40,21 +40,26 @@ impl RankingEngine {
         }
     }
 
-    /// Main scheduler loop - runs indefinitely at specified time daily
-    pub async fn run(&self) {
+    /// Main scheduler loop - runs daily at `execution_time` until `shutdown` becomes `true`.
+    pub async fn run(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         info!(
             "🚀 Ranking engine started (execution time: {})",
             self.execution_time
         );
 
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             // Calculate next execution time
             let next_execution = match self.calculate_next_execution_time() {
                 Ok(time) => time,
                 Err(e) => {
                     error!("Failed to calculate next execution time: {:#}", e);
                     // Wait for an hour and try again
-                    sleep(Duration::from_secs(3600)).await;
+                    if sleep_or_shutdown(Duration::from_secs(3600), &mut shutdown).await {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -68,7 +73,9 @@ impl RankingEngine {
             );
 
             // Wait until execution time
-            sleep(duration_until_execution).await;
+            if sleep_or_shutdown(duration_until_execution, &mut shutdown).await {
+                break;
+            }
 
             // Execute all ranking tasks
             if let Err(e) = self.execute_all_ranking_tasks().await {
@@ -76,7 +83,9 @@ impl RankingEngine {
             }
 
             // Sleep a bit to avoid executing twice in the same minute
-            sleep(Duration::from_secs(60)).await;
+            if sleep_or_shutdown(Duration::from_secs(60), &mut shutdown).await {
+                break;
+            }
         }
     }
 

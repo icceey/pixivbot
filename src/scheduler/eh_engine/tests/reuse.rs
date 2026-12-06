@@ -111,7 +111,7 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
         None,
         Arc::clone(&archive_config),
     )
-    .tick()
+    .tick(None)
     .await
     .unwrap();
     let completed_a = eh_download_queue::Entity::find_by_id(chat_a.id)
@@ -214,7 +214,7 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
             ..make_config()
         }),
     )
-    .tick()
+    .tick(None)
     .await
     .unwrap();
     let completed_b = eh_download_queue::Entity::find_by_id(chat_b.id)
@@ -516,7 +516,7 @@ async fn configured_archive_delivery_then_later_telegraph_subscription() {
         None,
         Arc::clone(&archive_config),
     )
-    .tick()
+    .tick(None)
     .await
     .unwrap();
     let archive_ledger = eh_gallery_push_ledger::Entity::find()
@@ -636,7 +636,7 @@ async fn configured_archive_delivery_then_later_telegraph_subscription() {
         None,
         Arc::clone(&archive_config),
     )
-    .tick()
+    .tick(None)
     .await
     .unwrap();
     assert_eq!(
@@ -826,7 +826,7 @@ async fn overlapping_subscriptions_deliver_gallery_once() {
         None,
         Arc::clone(&config),
     )
-    .tick()
+    .tick(None)
     .await
     .unwrap();
     let ledger = eh_gallery_push_ledger::Entity::find()

@@ -4,7 +4,7 @@ use crate::db::types::{AuthorState, PendingIllust, SubscriptionState, TaskType};
 use crate::pixiv::client::PixivClient;
 use crate::scheduler::helpers::{
     apply_subscription_tag_filter, author_subscription_state, get_chat_if_should_notify,
-    process_illust_push, AuthorContext, PushResult, INTER_SUBSCRIPTION_DELAY_MS,
+    process_illust_push, wait_for_shutdown, AuthorContext, PushResult, INTER_SUBSCRIPTION_DELAY_MS,
 };
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -12,8 +12,20 @@ use pixiv_client::Illust;
 use rand::RngExt;
 use std::sync::Arc;
 use teloxide::prelude::*;
+use tokio::sync::watch;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, error, info, warn};
+
+pub struct AuthorEngineConfig {
+    pub repo: Arc<Repo>,
+    pub pixiv_client: PixivClient,
+    pub notifier: Notifier,
+    pub tick_interval_sec: u64,
+    pub min_task_interval_sec: u64,
+    pub max_task_interval_sec: u64,
+    pub max_retry_count: i32,
+    pub image_size: pixiv_client::ImageSize,
+}
 
 pub struct AuthorEngine {
     repo: Arc<Repo>,
@@ -27,39 +39,32 @@ pub struct AuthorEngine {
 }
 
 impl AuthorEngine {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        repo: Arc<Repo>,
-        pixiv_client: PixivClient,
-        notifier: Notifier,
-        tick_interval_sec: u64,
-        min_task_interval_sec: u64,
-        max_task_interval_sec: u64,
-        max_retry_count: i32,
-        image_size: pixiv_client::ImageSize,
-    ) -> Self {
+    pub fn new(config: AuthorEngineConfig) -> Self {
         Self {
-            repo,
-            pixiv_client,
-            notifier,
-            tick_interval_sec,
-            min_task_interval_sec,
-            max_task_interval_sec,
-            max_retry_count,
-            image_size,
+            repo: config.repo,
+            pixiv_client: config.pixiv_client,
+            notifier: config.notifier,
+            tick_interval_sec: config.tick_interval_sec,
+            min_task_interval_sec: config.min_task_interval_sec,
+            max_task_interval_sec: config.max_task_interval_sec,
+            max_retry_count: config.max_retry_count,
+            image_size: config.image_size,
         }
     }
 
-    /// Main scheduler loop - runs indefinitely
-    pub async fn run(&self) {
+    /// Main scheduler loop - runs until `shutdown` becomes `true`.
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         info!("🚀 Author engine started");
 
         let mut interval = tokio::time::interval(Duration::from_secs(self.tick_interval_sec));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            // Wait for tick interval before checking for tasks
-            interval.tick().await;
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => break,
+                _ = interval.tick() => {}
+            }
 
             if let Err(e) = self.tick().await {
                 error!("Author engine tick error: {:#}", e);

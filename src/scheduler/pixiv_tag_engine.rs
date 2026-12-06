@@ -6,13 +6,14 @@ use crate::db::repo::Repo;
 use crate::db::types::TaskType;
 use crate::pixiv::client::{PixivClient, SEARCH_TIMEZONE};
 use crate::scheduler::helpers::{
-    apply_subscription_tag_filter, get_chat_if_should_notify, process_illust_push, PushResult,
-    INTER_SUBSCRIPTION_DELAY_MS,
+    apply_subscription_tag_filter, get_chat_if_should_notify, process_illust_push,
+    wait_for_shutdown, PushResult, INTER_SUBSCRIPTION_DELAY_MS,
 };
 use anyhow::Result;
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use pixiv_client::{Illust, ImageSize};
 use std::sync::Arc;
+use tokio::sync::watch;
 use tokio::time::{sleep, Duration};
 use tracing::{error, warn};
 
@@ -56,24 +57,31 @@ impl PixivTagEngine {
         }
     }
 
-    pub async fn run(&self) {
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         let mut interval =
             tokio::time::interval(Duration::from_secs(self.tick_interval_sec.max(1)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
-            if let Err(e) = self.tick().await {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => break,
+                _ = interval.tick() => {}
+            }
+            if let Err(e) = self.tick(Some(&shutdown)).await {
                 error!("Pixiv tag scheduler failed: {:#}", e);
             }
         }
     }
 
-    async fn tick(&self) -> Result<()> {
+    async fn tick(&self, shutdown: Option<&watch::Receiver<bool>>) -> Result<()> {
         for task in self
             .repo
             .get_pending_tasks_by_type(TaskType::PixivTag, None)
             .await?
         {
+            if shutdown.is_some_and(|rx| *rx.borrow()) {
+                break;
+            }
             let result: Result<()> = async {
                 // Reserve a retry delay before network work, including on restart.
                 self.repo

@@ -1,8 +1,10 @@
 use crate::config::EhentaiConfig;
 use crate::db::{entities::eh_gallery_jobs, repo::Repo};
+use crate::scheduler::helpers::sleep_or_shutdown;
 use anyhow::{Context, Result};
 use media_publish::{rewrite_ipfs_gateway_nodes, TelegraphClient, TelegraphRewriteData};
 use std::sync::Arc;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 #[derive(serde::Deserialize)]
@@ -34,16 +36,21 @@ impl EhTelegraphRewriteWorker {
         }
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let idle_wait =
             tokio::time::Duration::from_secs(self.config.download_poll_interval_sec.max(10));
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             match self.tick().await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => error!("EhTelegraphRewriteWorker tick error: {:#}", error),
             }
-            tokio::time::sleep(idle_wait).await;
+            if sleep_or_shutdown(idle_wait, &mut shutdown).await {
+                break;
+            }
         }
     }
 

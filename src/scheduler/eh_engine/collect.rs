@@ -5,12 +5,13 @@ use crate::db::types::{
     EhFilter, EhPendingGallery, EhTagState, EhTaskKey, SubscriptionState, TaskType,
 };
 use crate::db::{entities::subscriptions, repo::Repo};
-use crate::scheduler::helpers::eh_tag_subscription_state;
+use crate::scheduler::helpers::{eh_tag_subscription_state, wait_for_shutdown};
 use anyhow::{Context, Result};
 use chrono::Local;
 use eh_client::{EhClient, EhGallery};
 use rand::RngExt;
 use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 /// Maximum search pages to fetch per tick.
@@ -47,13 +48,17 @@ impl EhEngine {
         }
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let mut interval =
             tokio::time::interval(tokio::time::Duration::from_secs(self.tick_interval_sec));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            interval.tick().await;
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => break,
+                _ = interval.tick() => {}
+            }
             if let Err(e) = self.tick().await {
                 error!("EhEngine tick error: {:#}", e);
             }

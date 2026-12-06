@@ -6,14 +6,14 @@ use crate::db::repo::eh_gallery_jobs::{
     DOWNLOAD_MODE_LEGACY, JOB_STATUS_DOWNLOADING,
 };
 use crate::db::{entities::eh_gallery_jobs, repo::Repo};
-use crate::scheduler::helpers::get_chat_if_should_notify;
+use crate::scheduler::helpers::{get_chat_if_should_notify, sleep_or_shutdown};
 use anyhow::{Context, Result};
 use eh_client::{parser::DownloadCost, ArchiveArtifacts, ArchiveDownloadOptions, EhClient};
 use media_publish::ImageUploader;
 use sea_orm::prelude::DateTime;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
@@ -238,10 +238,14 @@ impl EhDownloadWorker {
         }
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, shutdown: watch::Receiver<bool>) {
         let poll = self.config.download_poll_interval_sec.max(10);
+        let mut downloads_shutdown = shutdown.clone();
         let downloads = async {
             loop {
+                if *downloads_shutdown.borrow() {
+                    break;
+                }
                 match self.tick().await {
                     Ok(true) => continue,
                     Ok(false) => {}
@@ -252,15 +256,20 @@ impl EhDownloadWorker {
                         }
                     },
                 }
-                tokio::time::sleep(Duration::from_secs(poll)).await;
+                if sleep_or_shutdown(Duration::from_secs(poll), &mut downloads_shutdown).await {
+                    break;
+                }
             }
         };
         if self.queue == EhDownloadQueue::Main {
             // Orphan Abort requests may be slow. Retry in a separate future so
             // a failed startup sweep cannot strand files or stall downloads.
+            let mut cleanup_shutdown = shutdown;
             let orphan_cleanup = async {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(poll)).await;
+                    if sleep_or_shutdown(Duration::from_secs(poll), &mut cleanup_shutdown).await {
+                        break;
+                    }
                     if let Err(error) = self
                         .repo
                         .cleanup_eh_cache_orphans(

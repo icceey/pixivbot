@@ -1,9 +1,11 @@
 use crate::db::repo::Repo;
 use crate::db::types::TaskType;
 use crate::pixiv::client::PixivClient;
+use crate::scheduler::helpers::sleep_or_shutdown;
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveTime, TimeZone};
 use std::sync::Arc;
+use tokio::sync::watch;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, warn};
 
@@ -23,21 +25,26 @@ impl NameUpdateEngine {
         }
     }
 
-    /// Main scheduler loop - runs indefinitely at specified time daily
-    pub async fn run(&self) {
+    /// Main scheduler loop - runs daily at `execution_time` until `shutdown` becomes `true`.
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         info!(
             "🚀 Name update engine started (execution time: {})",
             self.execution_time
         );
 
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             // Calculate next execution time
             let next_execution = match self.calculate_next_execution_time() {
                 Ok(time) => time,
                 Err(e) => {
                     error!("Failed to calculate next execution time: {:#}", e);
                     // Wait for an hour and try again
-                    sleep(Duration::from_secs(3600)).await;
+                    if sleep_or_shutdown(Duration::from_secs(3600), &mut shutdown).await {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -51,7 +58,9 @@ impl NameUpdateEngine {
             );
 
             // Wait until execution time
-            sleep(duration_until_execution).await;
+            if sleep_or_shutdown(duration_until_execution, &mut shutdown).await {
+                break;
+            }
 
             // Execute author name updates
             if let Err(e) = self.update_all_author_names().await {
@@ -59,7 +68,9 @@ impl NameUpdateEngine {
             }
 
             // Sleep a bit to avoid executing twice in the same minute
-            sleep(Duration::from_secs(60)).await;
+            if sleep_or_shutdown(Duration::from_secs(60), &mut shutdown).await {
+                break;
+            }
         }
     }
 

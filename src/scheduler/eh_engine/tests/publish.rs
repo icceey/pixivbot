@@ -117,7 +117,7 @@ async fn test_publish_archive_only_keeps_family_until_cleanup() {
         Arc::new(make_config()),
     );
 
-    worker.tick().await.unwrap();
+    worker.tick(None).await.unwrap();
     let done = eh_download_queue::Entity::find_by_id(entry.id)
         .one(repo.db())
         .await
@@ -204,7 +204,7 @@ async fn test_publish_retry_skips_archive_after_marker() {
         None,
         config,
     );
-    worker.tick().await.unwrap();
+    worker.tick(None).await.unwrap();
 
     let model = eh_download_queue::Entity::find_by_id(entry.id)
         .one(repo.db())
@@ -313,7 +313,7 @@ async fn test_publish_terminal_send_failure_is_delivery_local_and_keeps_shared_f
         config,
     );
 
-    worker.tick().await.unwrap();
+    worker.tick(None).await.unwrap();
     let model = eh_download_queue::Entity::find_by_id(entry.id)
         .one(repo.db())
         .await
@@ -406,7 +406,7 @@ async fn direct_archive_only_variant_after_partial_publish_starts_a_clean_delive
         None,
         Arc::new(make_config()),
     );
-    initial_worker.tick().await.unwrap();
+    initial_worker.tick(None).await.unwrap();
 
     let partial = eh_download_queue::Entity::find_by_id(initial.id)
         .one(repo.db())
@@ -522,7 +522,7 @@ async fn direct_archive_only_variant_after_partial_publish_starts_a_clean_delive
         None,
         Arc::new(make_config()),
     );
-    replacement_worker.tick().await.unwrap();
+    replacement_worker.tick(None).await.unwrap();
 
     let requests = tg_server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
@@ -560,7 +560,7 @@ async fn telegram_failure_retries_only_one_delivery_without_repeating_shared_wor
         Arc::new(make_config()),
     );
 
-    worker.tick().await.unwrap();
+    worker.tick(None).await.unwrap();
 
     let failed = eh_download_queue::Entity::find_by_id(deliveries[0].id)
         .one(repo.db())
@@ -624,7 +624,7 @@ async fn archive_only_delivery_bypasses_upload_wait_and_disabled_chat_does_not_b
         Arc::new(make_config()),
     );
 
-    worker.tick().await.unwrap();
+    worker.tick(None).await.unwrap();
 
     let deferred = eh_download_queue::Entity::find_by_id(deliveries[0].id)
         .one(repo.db())
@@ -1050,7 +1050,7 @@ async fn hung_telegraph_send_releases_chat_and_preserves_archive_progress() {
         None,
         Arc::new(config),
     );
-    let tick = tokio::spawn(async move { worker.tick().await });
+    let tick = tokio::spawn(async move { worker.tick(None).await });
     tokio::time::timeout(Duration::from_secs(5), request_received.notified())
         .await
         .unwrap();

@@ -3,7 +3,7 @@ use crate::bot::notifier::Notifier;
 use crate::config::EhentaiConfig;
 use crate::db::repo::eh_gallery_jobs::{EhJobUploadFailureOutcome, EhMissingZipResetOutcome};
 use crate::db::{entities::eh_gallery_jobs, repo::Repo};
-use crate::scheduler::helpers::get_chat_if_should_notify;
+use crate::scheduler::helpers::{get_chat_if_should_notify, sleep_or_shutdown};
 use anyhow::{Context, Result};
 use eh_client::ArchiveArtifacts;
 use media_publish::{
@@ -11,7 +11,7 @@ use media_publish::{
     TelegraphImageUrlPair, UploadResumeContext, ZipArchiveUploadInput,
 };
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 const EH_UPLOAD_IMAGE_CHANNEL_CAPACITY: usize = 1;
@@ -139,16 +139,21 @@ impl EhUploadWorker {
         Ok(false)
     }
 
-    pub async fn run(self) {
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let idle_wait =
             tokio::time::Duration::from_secs(self.config.download_poll_interval_sec.max(10));
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             match self.tick().await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => error!("EhUploadWorker tick error: {:#}", error),
             }
-            tokio::time::sleep(idle_wait).await;
+            if sleep_or_shutdown(idle_wait, &mut shutdown).await {
+                break;
+            }
         }
     }
 

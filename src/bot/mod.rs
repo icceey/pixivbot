@@ -85,10 +85,9 @@ pub async fn run(
         .build();
     let shutdown_token = dispatcher.shutdown_token();
     let shutdown_watcher = tokio::spawn(async move {
-        if *shutdown.borrow() || shutdown.changed().await.is_ok() {
-            while shutdown_token.shutdown().is_err() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
+        crate::scheduler::wait_for_shutdown(&mut shutdown).await;
+        while shutdown_token.shutdown().is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     });
 

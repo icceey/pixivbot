@@ -384,7 +384,7 @@ async fn failed_download_and_interrupted_send_resume_after_reopen() {
     repo.enqueue_pixiv_tag_delivery(sub.id, &illust, now)
         .await
         .unwrap();
-    engine.tick().await.unwrap();
+    engine.tick(None).await.unwrap();
     // A failed middle download must not shift the acknowledged page indices.
     assert!(!server
         .received_requests()
@@ -438,7 +438,7 @@ async fn failed_download_and_interrupted_send_resume_after_reopen() {
     drop(repo);
     let repo = Arc::new(open_repo(&url).await);
     let engine = PixivTagEngine::new(repo.clone(), pixiv, notifier, &config, ImageSize::Large);
-    engine.tick().await.unwrap();
+    engine.tick(None).await.unwrap();
     assert!(
         repo.pixiv_push_progress(chat.id, illust.id)
             .await
