@@ -24,5 +24,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libavcodec59 libavformat59 libavutil57 libswscale6 libswresample4 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+ENV MALLOC_ARENA_MAX=2
 COPY --from=builder /app/pixivbot /app/pixivbot
 ENTRYPOINT ["/app/pixivbot"]

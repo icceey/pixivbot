@@ -9,8 +9,8 @@ use crate::scheduler::helpers::{
     apply_subscription_tag_filter, get_chat_if_should_notify, process_illust_push,
     wait_for_shutdown, PushResult, INTER_SUBSCRIPTION_DELAY_MS,
 };
-use anyhow::Result;
-use chrono::{DateTime, Days, Local, NaiveDate, Utc};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Days, Local, NaiveDate, TimeZone, Utc};
 use pixiv_client::{Illust, ImageSize};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -137,13 +137,7 @@ impl PixivTagEngine {
         };
         let start = previous.cursor_time.unwrap_or_else(|| {
             if previous.cursor_offset == 0 {
-                previous
-                    .cursor_date
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap()
-                    .and_local_timezone(SEARCH_TIMEZONE)
-                    .unwrap()
-                    .timestamp()
+                jst_day_start_timestamp(previous.cursor_date).unwrap_or(window_start)
             } else {
                 // An existing cursor without a timestamp needs one page checkpoint.
                 end
@@ -166,9 +160,13 @@ impl PixivTagEngine {
     ) -> Result<()> {
         let mut subscriptions = Vec::new();
         for sub in self.repo.list_subscriptions_by_task(task.id).await? {
-            if let Some(settings) = self.repo.pixiv_tag_settings(sub.id).await? {
-                subscriptions.push((sub, settings));
-            }
+            let Some(settings) = self.repo.pixiv_tag_settings(sub.id).await? else {
+                continue;
+            };
+            let Some(chat) = get_chat_if_should_notify(&self.repo, sub.chat_id).await? else {
+                continue;
+            };
+            subscriptions.push((sub, settings, chat));
         }
         if subscriptions.is_empty() {
             return Ok(());
@@ -230,7 +228,7 @@ impl PixivTagEngine {
 
     async fn enqueue_eligible(
         &self,
-        subscriptions: &[(subscriptions::Model, TagSettings)],
+        subscriptions: &[(subscriptions::Model, TagSettings, chats::Model)],
         illust: &Illust,
         created_at: i64,
         now: i64,
@@ -238,14 +236,11 @@ impl PixivTagEngine {
         if !illust.visible || created_at > now || now - created_at > self.window_hours * 3600 {
             return Ok(());
         }
-        for (sub, settings) in subscriptions {
+        for (sub, settings, chat) in subscriptions {
             if !matches_settings(illust, settings) {
                 continue;
             }
-            let Some(chat) = get_chat_if_should_notify(&self.repo, sub.chat_id).await? else {
-                continue;
-            };
-            if !apply_subscription_tag_filter(sub, &chat, [illust]).is_empty() {
+            if !apply_subscription_tag_filter(sub, chat, [illust]).is_empty() {
                 self.repo
                     .enqueue_pixiv_tag_delivery(sub.id, illust, now)
                     .await?;
@@ -257,7 +252,7 @@ impl PixivTagEngine {
     async fn scan(
         &self,
         task: &tasks::Model,
-        subscriptions: &[(subscriptions::Model, TagSettings)],
+        subscriptions: &[(subscriptions::Model, TagSettings, chats::Model)],
         scan: &mut TagScan,
         now: DateTime<Utc>,
     ) -> Result<()> {
@@ -271,7 +266,7 @@ impl PixivTagEngine {
                 .search_illusts(
                     &task.value,
                     scan.cursor_date,
-                    end_date,
+                    scan.cursor_date,
                     u32::try_from(scan.cursor_offset)?,
                 )
                 .await?;
@@ -359,8 +354,20 @@ fn matches_settings(illust: &Illust, settings: &TagSettings) -> bool {
             .is_none_or(|limit| i64::from(illust.page_count) <= limit)
 }
 
-/// Rebase the offset when a page crosses a date boundary. Reusing the old
-/// range's offset with a newer start date would skip the newer day's works.
+fn jst_day_start_timestamp(date: NaiveDate) -> Result<i64> {
+    let midnight = date.and_hms_opt(0, 0, 0).context("Invalid midnight time")?;
+    SEARCH_TIMEZONE
+        .from_local_datetime(&midnight)
+        .single()
+        .context("Invalid JST midnight timestamp")
+        .map(|dt| dt.timestamp())
+}
+
+/// Advance a single-day scan cursor (`start_date == end_date == scan.cursor_date`).
+///
+/// Pixiv's `sort=date_asc` search is not strictly monotonic in `create_date` and
+/// can surface works slightly outside the requested date. Scanning one JST day at
+/// a time avoids cross-day offset rebasing while guaranteeing monotonic progress.
 fn advance_scan(
     scan: &TagScan,
     observations: &[(Illust, i64)],
@@ -371,39 +378,42 @@ fn advance_scan(
         !observations.is_empty() || next.is_none(),
         "Empty search page with continuation"
     );
-    let dates = observations
-        .iter()
-        .map(|(_, timestamp)| {
-            DateTime::from_timestamp(*timestamp, 0)
-                .unwrap()
-                .with_timezone(&SEARCH_TIMEZONE)
-                .date_naive()
-        })
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        dates
-            .iter()
-            .all(|date| *date >= scan.cursor_date && *date <= end_date)
-            && observations.windows(2).all(|pair| pair[0].1 <= pair[1].1),
-        "Pixiv search did not return the requested ascending date range"
-    );
+    let day_start = jst_day_start_timestamp(scan.cursor_date)?;
+    let next_day = scan
+        .cursor_date
+        .checked_add_days(Days::new(1))
+        .context("Tag scan date overflow")?;
+    let day_end = jst_day_start_timestamp(next_day)?;
+
     let mut checkpoint = scan.clone();
-    if let Some((_, timestamp)) = observations.last() {
-        checkpoint.cursor_time = Some(*timestamp);
+    if let Some(max_time) = observations
+        .iter()
+        .map(|(_, timestamp)| *timestamp)
+        .filter(|timestamp| *timestamp >= day_start && *timestamp < day_end)
+        .max()
+    {
+        checkpoint.cursor_time = Some(
+            checkpoint
+                .cursor_time
+                .map_or(max_time, |prev| prev.max(max_time)),
+        );
     }
-    checkpoint.complete = next.is_none();
-    if let Some(next) = next {
-        checkpoint.cursor_offset = i64::from(next);
-        if let Some(&last_date) = dates.last().filter(|date| **date > scan.cursor_date) {
-            checkpoint.cursor_date = last_date;
-            checkpoint.cursor_offset = i64::try_from(
-                dates
-                    .iter()
-                    .rev()
-                    .take_while(|date| **date == last_date)
-                    .count(),
-            )?;
-        }
+
+    if let Some(next_offset) = next {
+        checkpoint.cursor_offset = i64::from(next_offset);
+        checkpoint.complete = false;
+    } else if scan.cursor_date < end_date {
+        checkpoint.cursor_date = next_day;
+        checkpoint.cursor_offset = 0;
+        checkpoint.cursor_time = Some(
+            checkpoint
+                .cursor_time
+                .map_or(day_end, |prev| prev.max(day_end)),
+        );
+        checkpoint.complete = false;
+    } else {
+        checkpoint.complete = true;
     }
+
     Ok(checkpoint)
 }

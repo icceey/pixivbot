@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::models::*;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 const APP_API_HOST: &str = "https://app-api.pixiv.net";
 const USER_AGENT_VALUE: &str = "PixivIOSApp/7.13.3 (iOS 14.6; iPhone13,2)";
@@ -21,7 +21,7 @@ struct TokenInfo {
 impl TokenInfo {
     /// 检查 token 是否已过期（提前 60 秒刷新，避免边界情况）
     fn is_expired(&self) -> bool {
-        Instant::now() >= self.expires_at - Duration::from_secs(60)
+        Instant::now() + Duration::from_secs(60) >= self.expires_at
     }
 }
 
@@ -29,6 +29,7 @@ impl TokenInfo {
 pub struct PixivClient {
     client: reqwest::Client,
     token_info: RwLock<Option<TokenInfo>>,
+    refresh_lock: Mutex<()>,
     refresh_token: String,
 }
 
@@ -42,21 +43,28 @@ impl PixivClient {
         Ok(Self {
             client,
             token_info: RwLock::new(None),
+            refresh_lock: Mutex::new(()),
             refresh_token,
         })
     }
 
     /// 使用 refresh_token 进行认证
     pub async fn login(&self) -> Result<()> {
+        let _guard = self.refresh_lock.lock().await;
+        self.refresh_access_token().await?;
+        Ok(())
+    }
+
+    async fn refresh_access_token(&self) -> Result<String> {
         let auth_response =
             auth::auth_with_refresh_token(&self.client, &self.refresh_token).await?;
 
-        // 计算过期时间点
         let expires_at = Instant::now() + Duration::from_secs(auth_response.expires_in);
+        let access_token = auth_response.access_token;
 
         let mut token_info = self.token_info.write().await;
         *token_info = Some(TokenInfo {
-            access_token: auth_response.access_token,
+            access_token: access_token.clone(),
             expires_at,
         });
 
@@ -65,28 +73,35 @@ impl PixivClient {
             auth_response.expires_in
         );
 
-        Ok(())
+        Ok(access_token)
     }
 
-    /// 确保 token 有效，如果过期则自动刷新
-    async fn ensure_token_valid(&self) -> Result<()> {
-        let needs_refresh = {
+    /// 确保 token 有效，如果过期则串行自动刷新并返回可用 access_token
+    async fn ensure_token_valid(&self) -> Result<String> {
+        {
             let token_info = self.token_info.read().await;
-            match &*token_info {
-                Some(info) => info.is_expired(),
-                None => true, // 从未登录过
+            if let Some(ref info) = *token_info {
+                if !info.is_expired() {
+                    return Ok(info.access_token.clone());
+                }
             }
-        };
-
-        if needs_refresh {
-            self.login().await?;
         }
 
-        Ok(())
+        let _guard = self.refresh_lock.lock().await;
+        {
+            let token_info = self.token_info.read().await;
+            if let Some(ref info) = *token_info {
+                if !info.is_expired() {
+                    return Ok(info.access_token.clone());
+                }
+            }
+        }
+
+        self.refresh_access_token().await
     }
 
     /// 构建请求头
-    async fn build_headers(&self) -> Result<HeaderMap> {
+    fn build_headers(access_token: &str) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
 
         // 设置 User-Agent
@@ -95,19 +110,12 @@ impl PixivClient {
         headers.insert("App-OS-Version", HeaderValue::from_static("14.6"));
 
         // 设置 Authorization
-        let token_info = self.token_info.read().await;
-        if let Some(ref info) = *token_info {
-            let auth_value = format!("Bearer {}", info.access_token);
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&auth_value)
-                    .map_err(|e| Error::Other(format!("Invalid auth header: {}", e)))?,
-            );
-        } else {
-            return Err(Error::Auth(
-                "Not authenticated, call login() first".to_string(),
-            ));
-        }
+        let auth_value = format!("Bearer {}", access_token);
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&auth_value)
+                .map_err(|e| Error::Other(format!("Invalid auth header: {}", e)))?,
+        );
 
         Ok(headers)
     }
@@ -119,10 +127,10 @@ impl PixivClient {
         params: &[(&str, String)],
     ) -> Result<T> {
         // 确保 token 有效，必要时自动刷新
-        self.ensure_token_valid().await?;
+        let access_token = self.ensure_token_valid().await?;
 
         let url = format!("{}{}", APP_API_HOST, path);
-        let headers = self.build_headers().await?;
+        let headers = Self::build_headers(&access_token)?;
 
         let response = self
             .client

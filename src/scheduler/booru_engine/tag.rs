@@ -547,7 +547,7 @@ impl BooruEngine {
 
         let mut successful_send = None;
         for url in image_urls {
-            let image_url = url.into_owned();
+            let image_url = url.to_owned();
             let send_result = self
                 .notifier
                 .notify_with_images(

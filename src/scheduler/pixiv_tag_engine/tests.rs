@@ -88,15 +88,14 @@ async fn page_checkpoint_and_candidates_commit_together_and_resume_after_reopen(
         .timestamp();
     let scan = repo.pixiv_tag_scan(task.id, oldest, 7).await.unwrap();
     let illusts = vec![
-        (illustration(1, "https://example.test", 1), boundary - 1),
-        (illustration(2, "https://example.test", 1), boundary),
+        (illustration(1, "https://example.test", 1), boundary - 60),
+        (illustration(2, "https://example.test", 1), boundary - 1),
     ];
-    // Switching the query's start date must rebase its offset. Carrying 30 into
-    // the new day would skip its first 29 not-yet-observed works.
-    let checkpoint = advance_scan(&scan, &illusts, Some(30), today).unwrap();
+    // Finishing a day before `end_date` advances to the next JST day at offset 0.
+    let checkpoint = advance_scan(&scan, &illusts, None, today).unwrap();
     assert_eq!(
         (checkpoint.cursor_date, checkpoint.cursor_offset),
-        (oldest + Days::new(1), 1)
+        (oldest + Days::new(1), 0)
     );
     repo.db()
         .execute_unprepared(
@@ -131,7 +130,7 @@ async fn page_checkpoint_and_candidates_commit_together_and_resume_after_reopen(
             resumed.cursor_offset,
             resumed.cursor_time
         ),
-        (checkpoint.cursor_date, 1, Some(boundary))
+        (checkpoint.cursor_date, 0, Some(boundary))
     );
     assert_eq!(repo.pixiv_tag_candidates(task.id).await.unwrap().len(), 2);
     repo.db().clone().close().await.unwrap();
@@ -280,14 +279,18 @@ async fn scan_timing_catches_up_with_the_advancing_window() {
         chrono::Duration::minutes(105)
     );
     now += engine.scan_interval(&previous, &scan, now);
-    // Each batch covers one publication hour; new works arrive during every wait.
+    // Each batch covers one publication hour within the active day; new works arrive during every wait.
     for _ in 0..48 {
         let previous = scan.clone();
-        let end = (scan.cursor_time.unwrap() + 3600).min(now.timestamp());
+        let next_day = scan.cursor_date + Days::new(1);
+        let day_end = jst_day_start_timestamp(next_day).unwrap();
+        let end_limit = (day_end - 1).min(now.timestamp());
+        let end = (scan.cursor_time.unwrap() + 3600).min(end_limit);
+        let has_more_in_day = end < end_limit;
         scan = advance_scan(
             &scan,
             &[(illust.clone(), end)],
-            (end < now.timestamp()).then_some(scan.cursor_offset as u32 + 1),
+            has_more_in_day.then_some(scan.cursor_offset as u32 + 1),
             now.with_timezone(&SEARCH_TIMEZONE).date_naive(),
         )
         .unwrap();
@@ -297,6 +300,75 @@ async fn scan_timing_catches_up_with_the_advancing_window() {
         now += engine.scan_interval(&previous, &scan, now);
     }
     assert!(scan.complete);
+}
+
+#[test]
+fn out_of_order_and_out_of_day_observations_advance_without_stalling_or_skewing_cursor() {
+    let day1 = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+    let day2 = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+    let day3 = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+    let day1_start = jst_day_start_timestamp(day1).unwrap();
+    let day2_start = jst_day_start_timestamp(day2).unwrap();
+    let day3_start = jst_day_start_timestamp(day3).unwrap();
+    let illust = illustration(1, "https://example.test", 1);
+
+    let initial = TagScan {
+        cursor_date: day1,
+        cursor_offset: 0,
+        cursor_time: None,
+        complete: false,
+    };
+
+    // Local timestamp inversion plus out-of-day outliers must not stall or skew cursor_time.
+    let page1 = advance_scan(
+        &initial,
+        &[
+            (illust.clone(), day1_start - 3600),
+            (illust.clone(), day1_start + 7200),
+            (illust.clone(), day1_start + 7140),
+            (illust.clone(), day3_start + 3600),
+        ],
+        Some(30),
+        day3,
+    )
+    .unwrap();
+    assert_eq!(page1.cursor_date, day1);
+    assert_eq!(page1.cursor_offset, 30);
+    assert_eq!(page1.cursor_time, Some(day1_start + 7200));
+    assert!(!page1.complete);
+
+    // Earlier timestamps on a later page must not move cursor_time backward.
+    let page2 = advance_scan(
+        &page1,
+        &[(illust.clone(), day1_start + 7000)],
+        Some(60),
+        day3,
+    )
+    .unwrap();
+    assert_eq!(page2.cursor_date, day1);
+    assert_eq!(page2.cursor_offset, 60);
+    assert_eq!(page2.cursor_time, Some(day1_start + 7200));
+    assert!(!page2.complete);
+
+    // Exhausting day1 advances to day2 at offset 0 with cursor_time at day2 midnight.
+    let day1_done =
+        advance_scan(&page2, &[(illust.clone(), day1_start + 7500)], None, day3).unwrap();
+    assert_eq!(day1_done.cursor_date, day2);
+    assert_eq!(day1_done.cursor_offset, 0);
+    assert_eq!(day1_done.cursor_time, Some(day2_start));
+    assert!(!day1_done.complete);
+
+    // An empty intermediate day still advances cleanly to the next day.
+    let empty_day2 = advance_scan(&day1_done, &[], None, day3).unwrap();
+    assert_eq!(empty_day2.cursor_date, day3);
+    assert_eq!(empty_day2.cursor_offset, 0);
+    assert_eq!(empty_day2.cursor_time, Some(day3_start));
+    assert!(!empty_day2.complete);
+
+    // Finishing the final day completes the sweep.
+    let done = advance_scan(&empty_day2, &[(illust, day3_start + 600)], None, day3).unwrap();
+    assert!(done.complete);
+    assert_eq!(done.cursor_time, Some(day3_start + 600));
 }
 
 #[tokio::test]

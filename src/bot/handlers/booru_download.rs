@@ -181,10 +181,16 @@ impl BotHandler {
 fn booru_post_image_urls(post: &booru_client::BooruPost) -> Vec<&str> {
     // Downloads prefer the original file; jpeg_url is the only fallback.
     // sample_url is a downscaled variant and preview_url is only a thumbnail.
-    [post.file_url.as_deref(), post.jpeg_url.as_deref()]
+    let mut urls = Vec::new();
+    for url in [post.file_url.as_deref(), post.jpeg_url.as_deref()]
         .into_iter()
         .flatten()
-        .collect()
+    {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
 }
 
 fn build_booru_caption(titles: &[String], failed: &[String]) -> String {

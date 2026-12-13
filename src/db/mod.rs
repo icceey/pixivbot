@@ -16,12 +16,14 @@ const SQLITE_BUSY_TIMEOUT_MS: u64 = 30_000;
 
 pub async fn establish_connection(database_url: &str) -> Result<DatabaseConnection> {
     let mut opt = ConnectOptions::new(database_url);
-    opt.max_connections(100)
-        .min_connections(5)
+    // SQLite allocates a dedicated worker thread and page cache per pooled
+    // connection. Keep the pool modest and avoid short connection lifetimes
+    // that constantly respawn worker threads and fragment glibc malloc arenas.
+    opt.max_connections(8)
+        .min_connections(1)
         .connect_timeout(Duration::from_secs(8))
-        .acquire_timeout(Duration::from_secs(8))
-        .idle_timeout(Duration::from_secs(8))
-        .max_lifetime(Duration::from_secs(8));
+        .acquire_timeout(Duration::from_secs(30))
+        .idle_timeout(Duration::from_secs(600));
     if opt.get_url().starts_with("sqlite:") {
         opt.map_sqlx_sqlite_opts(|sqlx_opt| {
             sqlx_opt
