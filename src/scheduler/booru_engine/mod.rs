@@ -18,7 +18,6 @@ use crate::utils::{caption, duration::parse_duration_key, sensitive};
 use anyhow::{Context, Result};
 use chrono::{Local, Utc};
 use rand::RngExt;
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use teloxide::prelude::*;
@@ -39,29 +38,73 @@ const MAX_GRACE_PUSH_PER_TICK: usize = 5;
 // Remaining ranking posts are reconsidered on the next tick.
 const MAX_RANKING_PUSH_PER_TICK: usize = 5;
 
-fn booru_post_image_urls(post: &booru_client::BooruPost) -> Vec<Cow<'_, str>> {
-    // Real-time (user-triggered) sends prefer the original file; sample_url
-    // is a downscaled variant and preview_url only a thumbnail.
-    [post.file_url.as_deref(), post.jpeg_url.as_deref()]
-        .into_iter()
-        .flatten()
-        .map(Cow::Borrowed)
-        .collect()
+// Telegram Bot API `sendPhoto` hard limits.
+const TELEGRAM_PHOTO_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const TELEGRAM_PHOTO_MAX_DIMENSION_SUM: u64 = 10_000;
+const TELEGRAM_PHOTO_MAX_ASPECT_RATIO: u64 = 20;
+
+fn dedupe_urls<'a>(candidates: impl IntoIterator<Item = Option<&'a str>>) -> Vec<&'a str> {
+    let mut urls = Vec::new();
+    for url in candidates.into_iter().flatten() {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
 }
 
-fn queued_booru_post_image_urls(post: &QueuedBooruPost) -> Vec<Cow<'_, str>> {
+fn exceeds_telegram_photo_dimensions(width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let w = u64::from(width);
+    let h = u64::from(height);
+    let (short, long) = if w <= h { (w, h) } else { (h, w) };
+    w + h > TELEGRAM_PHOTO_MAX_DIMENSION_SUM || long > short * TELEGRAM_PHOTO_MAX_ASPECT_RATIO
+}
+
+fn booru_post_image_urls(post: &booru_client::BooruPost) -> Vec<&str> {
+    let file_url = post.file_url.as_deref();
+    let jpeg_url = post.jpeg_url.as_deref();
+    let sample_url = post.sample_url.as_deref();
+
+    // Full-res file_url and jpeg_url share the original dimensions; if those
+    // exceed Telegram photo limits, go straight to the downscaled sample when available.
+    if exceeds_telegram_photo_dimensions(post.width, post.height) {
+        if let Some(sample) = sample_url {
+            return vec![sample];
+        }
+    }
+
+    // Skip an original that already exceeds Telegram's 10 MiB photo cap (and any
+    // identical jpeg_url alias) whenever a distinct smaller fallback exists.
+    if post
+        .file_size
+        .is_some_and(|size| size > TELEGRAM_PHOTO_MAX_BYTES)
+    {
+        let fallbacks = dedupe_urls([
+            jpeg_url.filter(|url| Some(*url) != file_url),
+            sample_url.filter(|url| Some(*url) != file_url),
+        ]);
+        if !fallbacks.is_empty() {
+            return fallbacks;
+        }
+    }
+
+    // Prefer original -> full-res JPEG -> downscaled sample (messages include
+    // a download-original button when enabled). preview_url is only a thumbnail.
+    dedupe_urls([file_url, jpeg_url, sample_url])
+}
+
+fn queued_booru_post_image_urls(post: &QueuedBooruPost) -> Vec<&str> {
     // Pending-queue retries keep sample_url (most reliable downscaled sample)
     // and fall back through jpeg_url to file_url. preview_url is only a
     // thumbnail and excluded as a final fallback.
-    [
+    dedupe_urls([
         post.sample_url.as_deref(),
         post.jpeg_url.as_deref(),
         post.file_url.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(Cow::Borrowed)
-    .collect()
+    ])
 }
 
 fn booru_post_has_image_url(post: &booru_client::BooruPost) -> bool {
