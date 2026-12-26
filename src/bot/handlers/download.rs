@@ -16,14 +16,92 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use teloxide::prelude::*;
-use teloxide::types::{ChatAction, InputFile, MessageEntityKind, MessageEntityRef, ParseMode};
+use teloxide::types::{ChatAction, InputFile, MessageEntityKind, ParseMode};
 use teloxide::utils::markdown;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, warn};
 
 /// Page number prefix for multi-page artworks in filenames
 const PAGE_PREFIX: &str = "p";
+
+static EH_GALLERY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"https?://(?:e-|ex)hentai\.org/g/(\d+)/([A-Za-z0-9_-]+)/?")
+        .expect("valid EH gallery regex")
+});
+
+/// Extracted text/caption and entity URLs from a replied-to Telegram message.
+pub(in crate::bot::handlers) struct ReplyContent {
+    /// Visible message text or caption with resolved `TextLink` and `Url` spans replaced by spaces.
+    pub text_without_links: String,
+    /// Parsed URLs from `TextLink` and `Url` entities in appearance order.
+    pub entity_urls: Vec<url::Url>,
+}
+
+impl ReplyContent {
+    pub(in crate::bot::handlers) fn from_reply(msg: &Message) -> Option<Self> {
+        let reply = msg.reply_to_message()?;
+        let (raw_text, entities) = if let Some(text) = reply.text() {
+            (text, reply.parse_entities())
+        } else if let Some(caption) = reply.caption() {
+            (caption, reply.parse_caption_entities())
+        } else {
+            return None;
+        };
+
+        let mut text_without_links = raw_text.to_owned();
+        let mut entity_urls = Vec::new();
+        for entity in entities.into_iter().flatten() {
+            let url = match entity.kind() {
+                MessageEntityKind::TextLink { url } => Some(url.clone()),
+                MessageEntityKind::Url => {
+                    let visible = entity.text();
+                    url::Url::parse(visible)
+                        .or_else(|_| url::Url::parse(&format!("https://{visible}")))
+                        .ok()
+                }
+                _ => None,
+            };
+            if let Some(url) = url {
+                entity_urls.push(url);
+                let range = entity.range();
+                // A link label is not another URL or bare ID. Keep byte offsets for later entities.
+                if text_without_links.get(range.clone()).is_some() {
+                    text_without_links.replace_range(range.clone(), &" ".repeat(range.len()));
+                }
+            }
+        }
+
+        Some(Self {
+            text_without_links,
+            entity_urls,
+        })
+    }
+
+    pub(in crate::bot::handlers) fn texts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.text_without_links.as_str())
+            .chain(self.entity_urls.iter().map(url::Url::as_str))
+    }
+}
+
+pub(in crate::bot::handlers) fn extract_eh_galleries_from_reply(
+    msg: &Message,
+) -> Vec<(u64, String)> {
+    let Some(reply) = ReplyContent::from_reply(msg) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut galleries = Vec::new();
+    for text in reply.texts() {
+        for gallery in extract_eh_galleries_from_text(text) {
+            if seen.insert(gallery.clone()) {
+                galleries.push(gallery);
+            }
+        }
+    }
+    galleries
+}
 
 impl BotHandler {
     /// Handle /download command
@@ -49,9 +127,7 @@ impl BotHandler {
 
         info!("Processing /download command from chat {}", chat_id);
 
-        let has_args = !args.trim().is_empty();
-
-        let (illust_ids, booru_refs) = self.extract_targets(&msg, &args, has_args).await;
+        let (illust_ids, booru_refs) = self.extract_targets(&msg, &args);
 
         // Check for e-hentai/exhentai gallery links
         let eh_galleries = self.extract_eh_galleries(&msg, &args);
@@ -101,6 +177,15 @@ impl BotHandler {
         // Handle eh gallery download via the download queue
         if let EhDownloadInput::Single(gid, token) = eh_decision {
             if let Some(eh_client) = &self.eh_client {
+                if !self.eh_config.send_archive {
+                    let hint = if self.has_telegraph {
+                        "❌ 当前未启用 E-Hentai ZIP 投递，请使用 /telegraph 或 /edl <url> telegraph=on。"
+                    } else {
+                        "❌ 当前未启用 E-Hentai ZIP 投递，且未配置 Telegraph；配置 Telegraph 后可使用 /telegraph 或 /edl <url> telegraph=on。"
+                    };
+                    bot.send_message(chat_id, hint).await?;
+                    return Ok(());
+                }
                 let metadata = eh_client.get_metadata(&[(gid, &token)]).await;
                 let title = match &metadata {
                     Ok(m) if !m.is_empty() => m[0].title.clone(),
@@ -187,12 +272,7 @@ impl BotHandler {
         result
     }
 
-    async fn extract_targets(
-        &self,
-        msg: &Message,
-        args: &str,
-        has_args: bool,
-    ) -> (Vec<u64>, Vec<BooruPostRef>) {
+    fn extract_targets(&self, msg: &Message, args: &str) -> (Vec<u64>, Vec<BooruPostRef>) {
         let mut ids = HashSet::new();
         let mut booru_seen: HashSet<(String, u64)> = HashSet::new();
         let mut booru_refs: Vec<BooruPostRef> = Vec::new();
@@ -213,42 +293,16 @@ impl BotHandler {
             }
         };
 
-        if !args.trim().is_empty() {
-            if let Ok(id) = args.trim().parse::<u64>() {
+        let trimmed = args.trim();
+        if !trimmed.is_empty() {
+            if let Ok(id) = trimmed.parse::<u64>() {
                 ids.insert(id);
             } else {
-                absorb(args, &mut ids, &mut booru_seen, &mut booru_refs);
+                absorb(trimmed, &mut ids, &mut booru_seen, &mut booru_refs);
             }
-        }
-
-        if !has_args && ids.is_empty() && booru_refs.is_empty() {
-            if let Some(reply_msg) = msg.reply_to_message() {
-                if let Some(text) = reply_msg.text().or_else(|| reply_msg.caption()) {
-                    absorb(text, &mut ids, &mut booru_seen, &mut booru_refs);
-                }
-
-                let entities: Vec<MessageEntityRef<'_>> = reply_msg
-                    .parse_entities()
-                    .into_iter()
-                    .flatten()
-                    .chain(reply_msg.parse_caption_entities().into_iter().flatten())
-                    .collect();
-
-                for entity in entities {
-                    match &entity.kind() {
-                        MessageEntityKind::TextLink { url } => {
-                            absorb(url.as_str(), &mut ids, &mut booru_seen, &mut booru_refs);
-                        }
-                        MessageEntityKind::Url => {
-                            if let Some(text) = reply_msg.text() {
-                                if let Some(url_text) = text.get(entity.range()) {
-                                    absorb(url_text, &mut ids, &mut booru_seen, &mut booru_refs);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+        } else if let Some(reply) = ReplyContent::from_reply(msg) {
+            for text in reply.texts() {
+                absorb(text, &mut ids, &mut booru_seen, &mut booru_refs);
             }
         }
 
@@ -262,15 +316,10 @@ impl BotHandler {
             return Vec::new();
         }
 
-        let reply_text = msg
-            .reply_to_message()
-            .and_then(|reply_msg| reply_msg.text().or_else(|| reply_msg.caption()));
         if !args.trim().is_empty() {
             extract_eh_galleries_from_text(args)
         } else {
-            reply_text
-                .map(extract_eh_galleries_from_text)
-                .unwrap_or_default()
+            extract_eh_galleries_from_reply(msg)
         }
     }
 
@@ -584,10 +633,9 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
 /// Extract all E-Hentai/ExHentai gallery URLs from text, returning (gid, token) pairs.
 /// Only accepts tokens with length >= 8, matching the validation in `parse_gallery_ref`.
 fn extract_eh_galleries_from_text(text: &str) -> Vec<(u64, String)> {
-    let re = Regex::new(r"https?://(?:e-|ex)hentai\.org/g/(\d+)/([A-Za-z0-9_-]+)/?")
-        .expect("valid EH gallery regex");
     let mut seen = HashSet::new();
-    re.captures_iter(text)
+    EH_GALLERY_REGEX
+        .captures_iter(text)
         .filter_map(|cap| {
             let gid = cap.get(1)?.as_str().parse::<u64>().ok()?;
             let token = cap.get(2)?.as_str().to_string();
@@ -628,9 +676,7 @@ fn args_have_bare_pixiv_ids_outside_eh_urls(args: &str) -> bool {
         return false;
     }
 
-    let eh_re = Regex::new(r"https?://(?:e-|ex)hentai\.org/g/\d+/[A-Za-z0-9_-]+/?")
-        .expect("valid EH gallery regex");
-    let without_eh = eh_re.replace_all(trimmed, " ");
+    let without_eh = EH_GALLERY_REGEX.replace_all(trimmed, " ");
     without_eh
         .split_whitespace()
         .any(|token| token.chars().all(|c| c.is_ascii_digit()))
@@ -639,6 +685,13 @@ fn args_have_bare_pixiv_ids_outside_eh_urls(args: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::EhentaiConfig;
+    use crate::db::repo::tests_helpers::setup_test_db;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use teloxide::adaptors::throttle::Limits;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn gallery_extraction_validates_tokens_and_deduplicates_complete_references() {
@@ -668,5 +721,92 @@ mod tests {
                 .collect();
             assert_eq!(extract_eh_galleries_from_text(input), expected, "{input}");
         }
+    }
+
+    #[tokio::test]
+    async fn eh_reply_caption_text_link_is_extracted_and_skips_metadata_when_archive_disabled() {
+        let caption = "📦 Test Gallery\n\n🔗 来源";
+        let link_utf16_offset = caption[..caption.find("来源").unwrap()]
+            .encode_utf16()
+            .count();
+        let msg: Message = serde_json::from_value(json!({
+            "message_id": 2,
+            "date": 1700000000,
+            "chat": {"id": 42, "type": "private", "first_name": "User"},
+            "from": {"id": 42, "is_bot": false, "first_name": "User"},
+            "text": "/download",
+            "reply_to_message": {
+                "message_id": 1,
+                "date": 1700000000,
+                "chat": {"id": 42, "type": "private", "first_name": "User"},
+                "from": {"id": 99, "is_bot": true, "first_name": "Bot"},
+                "document": {"file_id": "doc", "file_unique_id": "uniq"},
+                "caption": caption,
+                "caption_entities": [{
+                    "offset": link_utf16_offset,
+                    "length": "来源".encode_utf16().count(),
+                    "type": "text_link",
+                    "url": "https://e-hentai.org/g/12345/abcdef1234"
+                }]
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            extract_eh_galleries_from_reply(&msg),
+            vec![(12345, "abcdef1234".to_string())]
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/botfake_token/SendMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": {
+                    "message_id": 3,
+                    "date": 1700000000,
+                    "chat": {"id": 42, "type": "private"}
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/api.php"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let bot = Bot::new("fake_token")
+            .set_api_url(url::Url::parse(&server.uri()).unwrap())
+            .throttle(Limits::default());
+        let repo = Arc::new(setup_test_db().await.unwrap());
+        let eh_client = Arc::new(
+            eh_client::EhClient::new(
+                &server.uri(),
+                &format!("{}/api.php", server.uri()),
+                eh_client::EhCookies::default(),
+            )
+            .unwrap(),
+        );
+        let eh_config = EhentaiConfig {
+            send_archive: false,
+            ..Default::default()
+        };
+        let handler =
+            crate::bot::tests::test_handler(&bot, repo, None, Some(eh_client), eh_config, true);
+
+        handler
+            .handle_download(bot, msg, ChatId(42), String::new())
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let text = body["text"].as_str().unwrap();
+        assert!(
+            text.contains("/telegraph") && text.contains("/edl <url> telegraph=on"),
+            "{text}"
+        );
     }
 }

@@ -24,7 +24,7 @@ impl BotHandler {
         let parsed = args::parse_args(&args_str);
 
         let (target_chat_id, is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok(result) => result,
@@ -111,7 +111,7 @@ impl BotHandler {
         let parsed = args::parse_args(&args_str);
 
         let (target_chat_id, is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok(result) => result,

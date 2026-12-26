@@ -22,7 +22,7 @@ impl BotHandler {
         let parsed = args::parse_args(&args_str);
 
         let (target_chat_id, is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok(result) => result,
@@ -38,7 +38,9 @@ impl BotHandler {
 
         let parts: Vec<&str> = parsed.remaining.split_whitespace().collect();
 
-        if parts.is_empty() {
+        let Some((site_tags_str, rest)) = take_first_positional(&parts, |part| {
+            part.starts_with("order=") || is_booru_filter_token(part)
+        }) else {
             let available: Vec<&str> = self
                 .booru_registry
                 .iter()
@@ -49,9 +51,8 @@ impl BotHandler {
                 .parse_mode(ParseMode::MarkdownV2)
                 .await?;
             return Ok(());
-        }
+        };
 
-        let site_tags_str = parts[0];
         let (site_name, first_tag) = match site_tags_str.split_once(':') {
             Some((site, tags)) => (site, tags),
             None => {
@@ -102,7 +103,7 @@ impl BotHandler {
         let mut filter_arg_parts: Vec<&str> = Vec::new();
         let mut orderby: Option<OrderbyKind> = None;
 
-        for &part in &parts[1..] {
+        for &part in &rest {
             if let Some(val) = part.strip_prefix("order=") {
                 match OrderbyKind::from_str(val) {
                     Some(k) => {
@@ -119,12 +120,7 @@ impl BotHandler {
                 }
                 continue;
             }
-            if part.starts_with("score>")
-                || part.starts_with("fav>")
-                || part.starts_with("rating=")
-                || part.starts_with('+')
-                || part.starts_with('-')
-            {
+            if is_booru_filter_token(part) {
                 filter_arg_parts.push(part);
             } else {
                 booru_query_tags.push(part);
@@ -253,7 +249,7 @@ impl BotHandler {
         let parsed = args::parse_args(&args_str);
 
         let (target_chat_id, is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok(result) => result,
@@ -307,7 +303,23 @@ impl BotHandler {
             target
         } else {
             let parts: Vec<&str> = remaining.split_whitespace().collect();
-            let site_tags_str = parts[0];
+            let Some((site_tags_str, rest)) = take_first_positional(&parts, |part| {
+                part.starts_with("order=")
+                    || part.starts_with("scale=")
+                    || part.starts_with("interval=")
+                    || is_booru_filter_token(part)
+            }) else {
+                let available: Vec<&str> = self
+                    .booru_registry
+                    .iter()
+                    .map(|site| site.config.name.as_str())
+                    .collect();
+
+                bot.send_message(chat_id, build_bunsub_usage_message(&available))
+                    .parse_mode(ParseMode::MarkdownV2)
+                    .await?;
+                return Ok(());
+            };
             let (site_name, first_tag) = match site_tags_str.split_once(':') {
                 Some((site, tags)) => (site, tags),
                 None => {
@@ -329,7 +341,7 @@ impl BotHandler {
             let mut orderby: Option<OrderbyKind> = None;
             let mut popular_scale: Option<PopularScale> = None;
             let mut interval_key: Option<String> = None;
-            for &part in &parts[1..] {
+            for &part in &rest {
                 if let Some(val) = part.strip_prefix("order=") {
                     if val.is_empty() {
                         bot.send_message(chat_id, "❌ `order=` 需要值")
@@ -388,12 +400,7 @@ impl BotHandler {
                     interval_key = Some(duration_to_key(interval));
                     continue;
                 }
-                if part.starts_with("score>")
-                    || part.starts_with("fav>")
-                    || part.starts_with("rating=")
-                    || part.starts_with('+')
-                    || part.starts_with('-')
-                {
+                if is_booru_filter_token(part) {
                     filter_arg_parts.push(part);
                     continue;
                 }
@@ -513,7 +520,7 @@ impl BotHandler {
         let parsed = args::parse_args(&args_str);
 
         let (target_chat_id, is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok(result) => result,
@@ -528,7 +535,9 @@ impl BotHandler {
         };
 
         let parts: Vec<&str> = parsed.remaining.split_whitespace().collect();
-        if parts.is_empty() {
+        let Some((site_tags_str, rest)) = take_first_positional(&parts, |part| {
+            part.starts_with("scale=") || is_booru_filter_token(part)
+        }) else {
             let usage = if fixed_scale.is_some() {
                 "❌ 用法: `/brankday|/brankweek|/brankmonth [ch=<频道ID>] <站点名:> [score>=N] [fav>=N] [rating=s,q,e] [+tag -tag]`"
             } else {
@@ -538,9 +547,8 @@ impl BotHandler {
                 .parse_mode(ParseMode::MarkdownV2)
                 .await?;
             return Ok(());
-        }
+        };
 
-        let site_tags_str = parts[0];
         let (site_name, first_tag) = match site_tags_str.split_once(':') {
             Some((site, tags)) if !site.is_empty() => (site, tags),
             _ => {
@@ -592,7 +600,7 @@ impl BotHandler {
         let mut filter_arg_parts: Vec<&str> = Vec::new();
         let mut dynamic_scale: Option<PopularScale> = None;
 
-        for &part in &parts[1..] {
+        for &part in &rest {
             if let Some(val) = part.strip_prefix("scale=") {
                 if fixed_scale.is_some() {
                     bot.send_message(
@@ -600,7 +608,7 @@ impl BotHandler {
                         format!(
                             "❌ 此命令已固定榜单类型，不支持 `scale=` 参数\n\
                              如需选择榜单类型，请使用 `/brank {} scale={}`",
-                            markdown::escape(parts[0]),
+                            markdown::escape(site_tags_str),
                             markdown::escape(val)
                         ),
                     )
@@ -624,12 +632,7 @@ impl BotHandler {
                 continue;
             }
 
-            if part.starts_with("score>")
-                || part.starts_with("fav>")
-                || part.starts_with("rating=")
-                || part.starts_with('+')
-                || part.starts_with('-')
-            {
+            if is_booru_filter_token(part) {
                 filter_arg_parts.push(part);
             } else {
                 booru_query_tags.push(part);
@@ -750,7 +753,7 @@ impl BotHandler {
         let parsed = args::parse_args(&args_str);
 
         let (target_chat_id, is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok(result) => result,
@@ -765,18 +768,18 @@ impl BotHandler {
         };
 
         let parts: Vec<&str> = parsed.remaining.split_whitespace().collect();
-        if parts.is_empty() {
+        let Some((site_interval, rest)) = take_first_positional(&parts, is_booru_filter_token)
+        else {
             bot.send_message(
                 chat_id,
-                 "❌ 用法: `/brand [ch=<频道ID>] <站点名:间隔> [score>=N] [fav>=N] [rating=s,q,e] [+tag -tag]`\n\
+                "❌ 用法: `/brand [ch=<频道ID>] <站点名:间隔> [score>=N] [fav>=N] [rating=s,q,e] [+tag -tag]`\n\
                   间隔支持简易格式 `1h` `30m` `1d2h`",
             )
             .parse_mode(ParseMode::MarkdownV2)
             .await?;
             return Ok(());
-        }
+        };
 
-        let site_interval = parts[0];
         let (site_name, interval_str) = match site_interval.split_once(':') {
             Some((site, interval)) if !site.is_empty() && !interval.is_empty() => (site, interval),
             _ => {
@@ -830,7 +833,7 @@ impl BotHandler {
             return Ok(());
         }
 
-        let (booru_filter, tag_filter) = match parse_booru_filter_args(&parts[1..]) {
+        let (booru_filter, tag_filter) = match parse_booru_filter_args(&rest) {
             Ok(result) => result,
             Err(msg) => {
                 bot.send_message(chat_id, format!("❌ {}", msg)).await?;
@@ -905,6 +908,25 @@ impl BotHandler {
 
         Ok(())
     }
+}
+
+fn is_booru_filter_token(part: &str) -> bool {
+    part.starts_with("score>")
+        || part.starts_with("fav>")
+        || part.starts_with("rating=")
+        || part.starts_with('+')
+        || part.starts_with('-')
+}
+
+fn take_first_positional<'a>(
+    parts: &[&'a str],
+    is_option: impl Fn(&str) -> bool,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    let idx = parts.iter().position(|part| !is_option(part))?;
+    let mut rest = Vec::with_capacity(parts.len() - 1);
+    rest.extend_from_slice(&parts[..idx]);
+    rest.extend_from_slice(&parts[idx + 1..]);
+    Some((parts[idx], rest))
 }
 
 fn parse_booru_filter_args(args: &[&str]) -> Result<(BooruFilter, TagFilter), String> {

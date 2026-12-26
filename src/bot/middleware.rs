@@ -44,7 +44,8 @@ where
 {
     dptree::filter_map_async(
         move |message: Message, repo: Arc<Repo>, handler: super::BotHandler| async move {
-            match ensure_user_and_chat(&message, &repo, &handler).await {
+            let user = super::permissions::message_actor(&message)?;
+            match ensure_user_and_chat(&message, user, &repo, &handler).await {
                 Ok(ctx) => {
                     info!(
                         "User {} (role: {:?}) in chat {} (enabled: {})",
@@ -86,14 +87,12 @@ where
 /// 确保用户和聊天在数据库中存在
 ///
 /// 如果用户或聊天不存在，则创建新记录；Owner 用户会被自动识别。
-/// 如果消息没有用户信息，返回错误。
 async fn ensure_user_and_chat(
     msg: &Message,
+    user: &teloxide::types::User,
     repo: &Repo,
     handler: &super::BotHandler,
 ) -> Result<UserChatContext> {
-    let user = super::permissions::message_actor(msg)
-        .context("Message has no identifiable human sender")?;
     let chat_id = msg.chat.id.0;
     let chat_type = match msg.chat.is_group() || msg.chat.is_supergroup() {
         true => "group",
