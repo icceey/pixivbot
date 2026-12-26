@@ -11,9 +11,9 @@ use super::Repo;
 use crate::config::EhentaiConfig;
 use crate::db::entities::{eh_download_queue, eh_gallery_jobs, eh_gallery_push_ledger};
 use crate::db::repo::eh_download_queue::{
-    claim_generation_filter, eh_pending_telegraph_delivery_filter, is_retryable_sqlite_lock_error,
-    merge_subscription_ids, merge_telegraph_subscription_ids, EH_CHAT_LOCKS, SOURCE_DIRECT,
-    SOURCE_SUBSCRIPTION, SQLITE_TRANSACTION_ATTEMPTS,
+    claim_generation_filter, eh_pending_telegraph_delivery_filter, merge_subscription_ids,
+    merge_telegraph_subscription_ids, retry_on_sqlite_lock, EH_CHAT_LOCKS, SOURCE_DIRECT,
+    SOURCE_SUBSCRIPTION,
 };
 use crate::db::repo::eh_gallery_push_ledger::{record_eh_push_in_txn, EhPushSurface};
 use crate::db::repo::eh_gallery_results::{

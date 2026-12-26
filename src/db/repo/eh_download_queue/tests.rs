@@ -1158,16 +1158,14 @@ async fn test_background_download_lifecycle_success_retry_and_stale_reset() {
     eh_gallery_jobs::Entity::update_many()
         .set(eh_gallery_jobs::ActiveModel {
             background_download_status: Set(Some(BACKGROUND_STATUS_RUNNING.to_string())),
-            background_download_started_at: Set(Some(
-                Local::now().naive_local() - chrono::Duration::seconds(7200),
-            )),
+            background_download_started_at: Set(Some(Local::now().naive_local())),
             ..Default::default()
         })
         .filter(eh_gallery_jobs::Column::Id.eq(model.job_id.unwrap()))
         .exec(&repo.db)
         .await
         .unwrap();
-    let reset = repo.reset_stale_eh_shared_work(3600, 3600).await.unwrap();
+    let reset = repo.reset_stale_eh_shared_work().await.unwrap();
     assert_eq!(reset.backgrounds, 1);
     let reset_row = eh_gallery_jobs::Entity::find_by_id(model.job_id.unwrap())
         .one(&repo.db)

@@ -524,45 +524,82 @@ impl Repo {
         expected_zip_path: &str,
         max_retry_count: u8,
     ) -> Result<EhMissingZipResetOutcome> {
-        let txn = self
-            .db
-            .begin()
-            .await
-            .context("Failed to begin missing shared EH ZIP reset transaction")?;
-        let result: Result<EhMissingZipResetOutcome> = async {
-            let Some(job) = eh_gallery_jobs::Entity::find_by_id(job_id)
-                .one(&txn)
+        retry_on_sqlite_lock(|| async {
+            let txn = self
+                .db
+                .begin()
                 .await
-                .context("Failed to fetch shared EH job for missing ZIP reset")?
-            else {
-                return Ok(EhMissingZipResetOutcome::Stale);
-            };
-            if job.status != JOB_STATUS_DOWNLOADED
-                || job.started_at != Some(expected_started_at)
-                || job.zip_path.as_deref() != Some(expected_zip_path)
-                || job.telegraph_status == TELEGRAPH_STATUS_UPLOADING
-            {
-                return Ok(EhMissingZipResetOutcome::Stale);
-            }
-            let retry_count = job
-                .retry_count
-                .checked_add(1)
-                .context("Shared EH missing ZIP retry count overflow")?;
-            let now = Local::now().naive_local();
-            if retry_count > i32::from(max_retry_count) {
-                let exhausted = eh_gallery_jobs::Entity::update_many()
+                .context("Failed to begin missing shared EH ZIP reset transaction")?;
+            let result: Result<EhMissingZipResetOutcome> = async {
+                let Some(job) = eh_gallery_jobs::Entity::find_by_id(job_id)
+                    .one(&txn)
+                    .await
+                    .context("Failed to fetch shared EH job for missing ZIP reset")?
+                else {
+                    return Ok(EhMissingZipResetOutcome::Stale);
+                };
+                if job.status != JOB_STATUS_DOWNLOADED
+                    || job.started_at != Some(expected_started_at)
+                    || job.zip_path.as_deref() != Some(expected_zip_path)
+                    || job.telegraph_status == TELEGRAPH_STATUS_UPLOADING
+                {
+                    return Ok(EhMissingZipResetOutcome::Stale);
+                }
+                let retry_count = job
+                    .retry_count
+                    .checked_add(1)
+                    .context("Shared EH missing ZIP retry count overflow")?;
+                let now = Local::now().naive_local();
+                if retry_count > i32::from(max_retry_count) {
+                    let exhausted = eh_gallery_jobs::Entity::update_many()
+                        .set(eh_gallery_jobs::ActiveModel {
+                            status: Set(JOB_STATUS_FAILED.to_string()),
+                            error: Set(Some("cached EH ZIP is missing".to_string())),
+                            retry_count: Set(retry_count),
+                            completed_at: Set(Some(now)),
+                            next_retry_at: Set(None),
+                            ..Default::default()
+                        })
+                        .col_expr(
+                            eh_gallery_jobs::Column::CleanupStatus,
+                            cleanup_pending_when_zip_owned_expr(),
+                        )
+                        .filter(eh_gallery_jobs::Column::Id.eq(job_id))
+                        .filter(eh_gallery_jobs::Column::Status.eq(JOB_STATUS_DOWNLOADED))
+                        .filter(eh_gallery_jobs::Column::StartedAt.eq(expected_started_at))
+                        .filter(eh_gallery_jobs::Column::ZipPath.eq(expected_zip_path))
+                        .filter(
+                            eh_gallery_jobs::Column::TelegraphStatus.ne(TELEGRAPH_STATUS_UPLOADING),
+                        )
+                        .exec(&txn)
+                        .await
+                        .context("Failed to fail shared EH job after missing ZIP retries")?;
+                    if exhausted.rows_affected == 0 {
+                        return Ok(EhMissingZipResetOutcome::Stale);
+                    }
+                    // Terminal download failures match the ordinary claim-failure
+                    // path: active deliveries fail once, without erasing a
+                    // successfully sent surface marker.
+                    fail_active_eh_job_deliveries_in_txn(&txn, job_id).await?;
+                    return Ok(EhMissingZipResetOutcome::Exhausted);
+                }
+                let retry_at = now
+                    .checked_add_signed(chrono::Duration::seconds(Self::backoff_delay_secs(
+                        retry_count,
+                    )))
+                    .context("Shared EH missing ZIP retry deadline overflow")?;
+                let reset = eh_gallery_jobs::Entity::update_many()
                     .set(eh_gallery_jobs::ActiveModel {
-                        status: Set(JOB_STATUS_FAILED.to_string()),
+                        status: Set(JOB_STATUS_PENDING.to_string()),
+                        zip_path: Set(None),
+                        file_size: Set(0_i64),
+                        gp_cost: Set(0_i64),
+                        completed_at: Set(None),
+                        next_retry_at: Set(Some(retry_at)),
                         error: Set(Some("cached EH ZIP is missing".to_string())),
                         retry_count: Set(retry_count),
-                        completed_at: Set(Some(now)),
-                        next_retry_at: Set(None),
                         ..Default::default()
                     })
-                    .col_expr(
-                        eh_gallery_jobs::Column::CleanupStatus,
-                        cleanup_pending_when_zip_owned_expr(),
-                    )
                     .filter(eh_gallery_jobs::Column::Id.eq(job_id))
                     .filter(eh_gallery_jobs::Column::Status.eq(JOB_STATUS_DOWNLOADED))
                     .filter(eh_gallery_jobs::Column::StartedAt.eq(expected_started_at))
@@ -570,76 +607,44 @@ impl Repo {
                     .filter(eh_gallery_jobs::Column::TelegraphStatus.ne(TELEGRAPH_STATUS_UPLOADING))
                     .exec(&txn)
                     .await
-                    .context("Failed to fail shared EH job after missing ZIP retries")?;
-                if exhausted.rows_affected == 0 {
+                    .context("Failed to reset shared EH job for missing ZIP")?;
+                if reset.rows_affected == 0 {
                     return Ok(EhMissingZipResetOutcome::Stale);
                 }
-                // Terminal download failures match the ordinary claim-failure
-                // path: active deliveries fail once, without erasing a
-                // successfully sent surface marker.
-                fail_active_eh_job_deliveries_in_txn(&txn, job_id).await?;
-                return Ok(EhMissingZipResetOutcome::Exhausted);
-            }
-            let retry_at = now
-                .checked_add_signed(chrono::Duration::seconds(Self::backoff_delay_secs(
-                    retry_count,
-                )))
-                .context("Shared EH missing ZIP retry deadline overflow")?;
-            let reset = eh_gallery_jobs::Entity::update_many()
-                .set(eh_gallery_jobs::ActiveModel {
-                    status: Set(JOB_STATUS_PENDING.to_string()),
-                    zip_path: Set(None),
-                    file_size: Set(0_i64),
-                    gp_cost: Set(0_i64),
-                    completed_at: Set(None),
-                    next_retry_at: Set(Some(retry_at)),
-                    error: Set(Some("cached EH ZIP is missing".to_string())),
-                    retry_count: Set(retry_count),
-                    ..Default::default()
-                })
-                .filter(eh_gallery_jobs::Column::Id.eq(job_id))
-                .filter(eh_gallery_jobs::Column::Status.eq(JOB_STATUS_DOWNLOADED))
-                .filter(eh_gallery_jobs::Column::StartedAt.eq(expected_started_at))
-                .filter(eh_gallery_jobs::Column::ZipPath.eq(expected_zip_path))
-                .filter(eh_gallery_jobs::Column::TelegraphStatus.ne(TELEGRAPH_STATUS_UPLOADING))
-                .exec(&txn)
-                .await
-                .context("Failed to reset shared EH job for missing ZIP")?;
-            if reset.rows_affected == 0 {
-                return Ok(EhMissingZipResetOutcome::Stale);
-            }
 
-            // Other archive consumers may already have claimed their delivery.
-            // Put only marker-less archive work back into waiting; never erase a
-            // successfully sent surface marker.
-            eh_download_queue::Entity::update_many()
-                .set(eh_download_queue::ActiveModel {
-                    status: Set(DELIVERY_STATUS_WAITING.to_string()),
-                    next_retry_at: Set(None),
-                    ..Default::default()
-                })
-                .filter(eh_download_queue::Column::JobId.eq(job_id))
-                .filter(eh_download_queue::Column::Status.eq(DELIVERY_STATUS_PUBLISHING))
-                .filter(eh_download_queue::Column::ArchiveSentAt.is_null())
-                .exec(&txn)
-                .await
-                .context("Failed to release shared EH archive deliveries after missing ZIP")?;
-            Ok(EhMissingZipResetOutcome::Reset)
-        }
-        .await;
-        match result {
-            Ok(reset) => txn
-                .commit()
-                .await
-                .context("Failed to commit missing shared EH ZIP reset transaction")
-                .map(|()| reset),
-            Err(error) => {
-                txn.rollback()
+                // Other archive consumers may already have claimed their delivery.
+                // Put only marker-less archive work back into waiting; never erase a
+                // successfully sent surface marker.
+                eh_download_queue::Entity::update_many()
+                    .set(eh_download_queue::ActiveModel {
+                        status: Set(DELIVERY_STATUS_WAITING.to_string()),
+                        next_retry_at: Set(None),
+                        ..Default::default()
+                    })
+                    .filter(eh_download_queue::Column::JobId.eq(job_id))
+                    .filter(eh_download_queue::Column::Status.eq(DELIVERY_STATUS_PUBLISHING))
+                    .filter(eh_download_queue::Column::ArchiveSentAt.is_null())
+                    .exec(&txn)
                     .await
-                    .context("Failed to roll back missing shared EH ZIP reset transaction")?;
-                Err(error)
+                    .context("Failed to release shared EH archive deliveries after missing ZIP")?;
+                Ok(EhMissingZipResetOutcome::Reset)
             }
-        }
+            .await;
+            match result {
+                Ok(reset) => txn
+                    .commit()
+                    .await
+                    .context("Failed to commit missing shared EH ZIP reset transaction")
+                    .map(|()| reset),
+                Err(error) => {
+                    txn.rollback()
+                        .await
+                        .context("Failed to roll back missing shared EH ZIP reset transaction")?;
+                    Err(error)
+                }
+            }
+        })
+        .await
     }
 
     pub async fn defer_eh_job_download(&self, job_id: i32, delay_secs: i64) -> Result<()> {
