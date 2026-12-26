@@ -1,6 +1,16 @@
 use super::*;
+use chrono::DateTime;
 
 impl BooruEngine {
+    fn has_score_fav_filter(
+        subscription: &crate::db::entities::subscriptions::Model,
+        engine_type: booru_client::BooruEngineType,
+    ) -> bool {
+        subscription.booru_filter.as_ref().is_some_and(|f| {
+            f.score_min.is_some() || (f.fav_count_min.is_some() && engine_type.supports_fav_count())
+        })
+    }
+
     pub(super) async fn execute_booru_tag_task(
         &self,
         task: &crate::db::entities::tasks::Model,
@@ -33,28 +43,34 @@ impl BooruEngine {
             );
             (Vec::new(), true)
         } else {
-            // Use the oldest latest_post_id across ALL subscriptions (including
-            // those with pending queues) so that when a pending sub's queue drains,
-            // it can still process newly fetched posts from its cursor position.
-            let oldest_latest_id = subscriptions
-                .iter()
-                .filter_map(|sub| {
-                    let state = booru_tag_subscription_state(sub)?;
-                    Some(state.latest_post_id)
-                })
-                .min();
-
-            let booru_filters: Vec<Option<&BooruFilter>> = subscriptions
+            let active_subs: Vec<_> = subscriptions
                 .iter()
                 .filter(|sub| {
                     booru_tag_subscription_state(sub).is_none_or(|s| s.pending_queue.is_empty())
                 })
+                .collect();
+
+            let oldest_latest_id = active_subs
+                .iter()
+                .filter_map(|sub| booru_tag_subscription_state(sub).map(|s| s.latest_post_id))
+                .min();
+
+            let grace_cutoff = active_subs
+                .iter()
+                .any(|sub| Self::has_score_fav_filter(sub, site_ctx.config.engine_type))
+                .then(|| {
+                    Utc::now()
+                        - chrono::Duration::hours(self.booru_config.grace_window_hours as i64)
+                });
+
+            let booru_filters: Vec<Option<&BooruFilter>> = active_subs
+                .iter()
                 .map(|sub| sub.booru_filter.as_ref())
                 .collect();
             let aggregate = BooruFilter::aggregate(&booru_filters);
             let api_tags = aggregate.to_api_tags(site_ctx.config.engine_type);
 
-            self.fetch_posts_since(site_ctx, tags, oldest_latest_id, &api_tags)
+            self.fetch_posts_since(site_ctx, tags, oldest_latest_id, grace_cutoff, &api_tags)
                 .await?
         };
 
@@ -136,20 +152,16 @@ impl BooruEngine {
         Ok(())
     }
 
-    /// Fetch posts since the given ID. Returns `(posts, reached_old)` where
-    /// `reached_old` indicates whether we successfully fetched back to (or past)
-    /// the `oldest_latest_id`. When `false`, some posts between the cursor and
-    /// the oldest fetched post may have been missed due to the MAX_FETCH_PAGES limit.
+    /// Fetch posts since `oldest_latest_id` (and for score/fav-filtered tasks, back
+    /// until `grace_cutoff`), capped at `MAX_FETCH_PAGES`.
     ///
     /// **Assumption**: The API returns posts sorted by ID descending (newest first).
-    /// This is the default behavior for Moebooru, Danbooru, and Gelbooru.
-    /// If a future engine returns differently-ordered results, the pagination
-    /// termination logic (checking `p.id <= last_id`) will malfunction.
     async fn fetch_posts_since(
         &self,
         site: &BooruSite,
         tags: &str,
         oldest_latest_id: Option<u64>,
+        grace_cutoff: Option<DateTime<Utc>>,
         api_filter_tags: &[String],
     ) -> Result<(Vec<booru_client::BooruPost>, bool)> {
         let mut all_posts = Vec::new();
@@ -158,6 +170,8 @@ impl BooruEngine {
 
         let query_tags = if api_filter_tags.is_empty() {
             tags.to_string()
+        } else if tags.is_empty() {
+            api_filter_tags.join(" ")
         } else {
             format!("{} {}", tags, api_filter_tags.join(" "))
         };
@@ -174,10 +188,16 @@ impl BooruEngine {
                 break;
             }
 
-            reached_old = match oldest_latest_id {
+            let reached_cursor = match oldest_latest_id {
                 Some(last_id) => posts.iter().any(|p| p.id <= last_id),
                 None => true,
             };
+            let reached_grace_cutoff = grace_cutoff.is_some_and(|cutoff| {
+                posts
+                    .iter()
+                    .any(|p| p.created_at.is_some_and(|created_at| created_at < cutoff))
+            });
+            reached_old = reached_cursor || reached_grace_cutoff;
 
             all_posts.extend(posts);
 
@@ -217,6 +237,7 @@ impl BooruEngine {
         engine_type: booru_client::BooruEngineType,
     ) -> Result<Option<BooruTagState>> {
         let chat_id = ChatId(subscription.chat_id);
+        let has_score_fav_filter = Self::has_score_fav_filter(subscription, engine_type);
 
         if let Some(ref state) = sub_state {
             if !state.pending_queue.is_empty() {
@@ -225,6 +246,7 @@ impl BooruEngine {
                         subscription,
                         chat,
                         state,
+                        has_score_fav_filter,
                         site_name,
                         base_url,
                         engine_type,
@@ -233,178 +255,107 @@ impl BooruEngine {
             }
         }
 
-        let has_score_fav_filter = subscription.booru_filter.as_ref().is_some_and(|f| {
-            f.score_min.is_some() || (f.fav_count_min.is_some() && engine_type.supports_fav_count())
-        });
+        let unique_posts = dedupe_booru_posts_by_id(posts);
+        if unique_posts.is_empty() {
+            return Ok(None);
+        }
 
         let has_existing_state = sub_state.is_some();
         let prev_state = sub_state.unwrap_or_else(|| BooruTagState::cleared(0));
-        let latest_id = prev_state.latest_post_id;
-        let unique_posts = dedupe_booru_posts_by_id(posts);
+        let mut next_state = prev_state.clone();
+        let now = Utc::now();
+        let grace_cutoff =
+            now - chrono::Duration::hours(self.booru_config.grace_window_hours as i64);
 
-        if !has_score_fav_filter {
-            let new_posts: Vec<&booru_client::BooruPost> = if has_existing_state {
-                unique_posts
-                    .iter()
-                    .copied()
-                    .filter(|p| p.id > latest_id)
-                    .collect()
-            } else {
-                unique_posts.iter().take(1).copied().collect()
-            };
+        if has_score_fav_filter {
+            next_state.gc_and_cap_pushed(grace_cutoff, self.booru_config.hot_posts_cap);
+        } else {
+            next_state.pushed_posts.clear();
+        }
 
-            if new_posts.is_empty() {
-                return Ok(None);
-            }
-
-            let newest_id = new_posts.iter().map(|p| p.id).max().unwrap_or(0);
-
-            if !reached_old && has_existing_state {
-                let oldest_fetched = new_posts.iter().map(|p| p.id).min().unwrap_or(0);
-                warn!(
-                    "Catch-up overflow for sub {} chat {}: advancing cursor from {} to {} \
-                     but posts in range {}..{} may have been missed (MAX_FETCH_PAGES exhausted)",
-                    subscription.id,
-                    ChatId(subscription.chat_id),
-                    latest_id,
-                    newest_id,
-                    latest_id + 1,
-                    oldest_fetched.saturating_sub(1),
-                );
-            }
-
-            let filtered = self.apply_booru_filters(subscription, chat, &new_posts, engine_type);
-
-            if filtered.is_empty() {
-                return Ok(Some(BooruTagState::cleared(newest_id)));
-            }
-
-            // Queue remaining posts for later delivery (applies to all modes).
-            // Filter out posts without any image URL at construction time to avoid
-            // tick-by-tick drain of permanently unsendable posts.
-            let queue: Vec<QueuedBooruPost> = filtered
+        let pushed_ids: HashSet<u64> = next_state.pushed_posts.iter().map(|p| p.id).collect();
+        let candidate_posts: Vec<&booru_client::BooruPost> = if has_existing_state {
+            unique_posts
                 .iter()
-                .skip(1)
-                .filter(|p| booru_post_has_image_url(p))
-                .map(|p| Self::post_to_queued(p))
-                .collect();
+                .copied()
+                .filter(|p| p.id > next_state.latest_post_id && !pushed_ids.contains(&p.id))
+                .collect()
+        } else {
+            // First run: only consider the single newest post so we don't spam history.
+            unique_posts
+                .iter()
+                .copied()
+                .max_by_key(|p| p.id)
+                .into_iter()
+                .collect()
+        };
 
-            let Some(first) = filtered.first() else {
-                return Ok(Some(BooruTagState::cleared(newest_id)));
-            };
+        if candidate_posts.is_empty() {
+            return Ok((has_existing_state && next_state != prev_state).then_some(next_state));
+        }
 
-            // Check if the first post has a sendable image URL. If not, skip it
-            // rather than queueing it for retry (it will never become sendable).
-            let has_image = booru_post_has_image_url(first);
+        let newest_id = candidate_posts.iter().map(|p| p.id).max().unwrap_or(0);
 
-            if !has_image {
-                warn!(
-                    "No image URL for booru post {} (sub {} chat {}), skipping",
-                    first.id, subscription.id, chat_id
-                );
-                return Ok(Some(BooruTagState {
-                    latest_post_id: newest_id,
-                    pending_queue: queue,
-                    retry_count: 0,
-                    hot_posts: Vec::new(),
-                }));
+        if !reached_old && has_existing_state {
+            let oldest_fetched = candidate_posts.iter().map(|p| p.id).min().unwrap_or(0);
+            warn!(
+                "Catch-up overflow for sub {} chat {}: floor cursor is {} (newest fetched {}), \
+                 posts in range {}..{} may have been missed (MAX_FETCH_PAGES exhausted)",
+                subscription.id,
+                chat_id,
+                next_state.latest_post_id,
+                newest_id,
+                next_state.latest_post_id + 1,
+                oldest_fetched.saturating_sub(1),
+            );
+        }
+
+        // Plain subscriptions advance cursor immediately; score/fav subscriptions also
+        // anchor the floor on first run so pre-subscription posts don't flood tick 2,
+        // while subsequent ticks hold the floor so late-ripening older IDs can match.
+        if !has_score_fav_filter || !has_existing_state {
+            next_state.latest_post_id = next_state.latest_post_id.max(newest_id);
+        }
+
+        let filtered = self.apply_booru_filters(subscription, chat, &candidate_posts, engine_type);
+        let mut sendable: Vec<&booru_client::BooruPost> = filtered
+            .into_iter()
+            .filter(|p| {
+                if booru_post_has_image_url(p) {
+                    true
+                } else {
+                    debug!(
+                        "No image URL for booru post {} (sub {} chat {}), skipping",
+                        p.id, subscription.id, chat_id
+                    );
+                    false
+                }
+            })
+            .collect();
+        // Deliver oldest qualifying post first so chat order is chronological and
+        // cap eviction never jumps the floor cursor ahead of queued overflow posts.
+        sendable.sort_by_key(|p| p.id);
+
+        let max_push = if has_score_fav_filter {
+            MAX_GRACE_PUSH_PER_TICK
+        } else {
+            1
+        };
+
+        for (idx, post) in sendable.iter().enumerate() {
+            if idx >= max_push {
+                next_state
+                    .pending_queue
+                    .extend(sendable[idx..].iter().map(|p| Self::post_to_queued(p)));
+                break;
+            }
+            if idx > 0 {
+                sleep(Duration::from_millis(INTER_SUBSCRIPTION_DELAY_MS)).await;
             }
 
             let send_ok = self
                 .push_single_post(
                     chat_id,
-                    subscription.id,
-                    first,
-                    chat,
-                    site_name,
-                    base_url,
-                    engine_type,
-                )
-                .await;
-
-            return Ok(Some(BooruTagState {
-                latest_post_id: newest_id,
-                pending_queue: if send_ok {
-                    queue
-                } else {
-                    // Failed: put the unsent post back at the front of the queue
-                    let mut full_queue = vec![Self::post_to_queued(first)];
-                    full_queue.extend(queue);
-                    full_queue
-                },
-                retry_count: if send_ok { 0 } else { 1 },
-                hot_posts: Vec::new(),
-            }));
-        }
-
-        let grace_window = chrono::Duration::hours(self.booru_config.grace_window_hours as i64);
-        let now = Utc::now();
-        let cutoff = now - grace_window;
-
-        // GC: drop hot posts older than grace window. For pushed entries being
-        // GC'd, advance the floor cursor to prevent re-push if they still appear
-        // in API results after eviction (cursor may have been held back by them).
-        let (live_hot, gc_hot): (Vec<HotPost>, Vec<HotPost>) = prev_state
-            .hot_posts
-            .into_iter()
-            .partition(|h| h.first_seen >= cutoff);
-        let gc_pushed_max = gc_hot
-            .iter()
-            .filter(|h| h.pushed)
-            .map(|h| h.id)
-            .max()
-            .unwrap_or(0);
-        let mut latest_id = latest_id.max(gc_pushed_max);
-        let mut hot_posts = live_hot;
-
-        let hot_ids: HashSet<u64> = hot_posts.iter().map(|h| h.id).collect();
-        let mut candidate_posts: Vec<&booru_client::BooruPost> = unique_posts
-            .iter()
-            .copied()
-            .filter(|p| p.id > latest_id || hot_ids.contains(&p.id))
-            // Mirror non-grace path (line ~653): skip posts without any image URL
-            // upfront. Letting them through would consume MAX_GRACE_SEND_ATTEMPTS
-            // failed sends and pin the cursor at (post_id - 1) for the entire
-            // grace window, since they're permanently unsendable.
-            .filter(|p| booru_post_has_image_url(p))
-            .collect();
-        // Mirror non-grace first-run behavior (line ~617): on a brand-new
-        // subscription (no prior state), only consider the single newest post
-        // to avoid spamming the chat with the entire fetched window.
-        if !has_existing_state {
-            candidate_posts = candidate_posts
-                .into_iter()
-                .max_by_key(|p| p.id)
-                .into_iter()
-                .collect();
-        }
-
-        let filtered_now =
-            self.apply_booru_filters(subscription, chat, &candidate_posts, engine_type);
-        let filtered_set: HashSet<u64> = filtered_now.iter().map(|p| p.id).collect();
-
-        // Precompute O(1) lookup sets to avoid O(n*m) scans of hot_posts
-        // across per-post filters in the to_push and add-to-hot loops below.
-        // hot_posts is capped at hot_posts_cap (default 500), candidate_posts
-        // can span MAX_FETCH_PAGES — naive .iter().any() compounds quickly.
-        let hot_pushed_ids: HashSet<u64> = hot_posts
-            .iter()
-            .filter(|h| h.pushed)
-            .map(|h| h.id)
-            .collect();
-        let mut hot_all_ids: HashSet<u64> = hot_posts.iter().map(|h| h.id).collect();
-
-        let to_push: Vec<&booru_client::BooruPost> = candidate_posts
-            .iter()
-            .copied()
-            .filter(|p| filtered_set.contains(&p.id) && !hot_pushed_ids.contains(&p.id))
-            .take(MAX_GRACE_PUSH_PER_TICK)
-            .collect();
-
-        for post in &to_push {
-            let sent = self
-                .push_single_post(
-                    ChatId(subscription.chat_id),
                     subscription.id,
                     post,
                     chat,
@@ -413,118 +364,83 @@ impl BooruEngine {
                     engine_type,
                 )
                 .await;
-            if sent {
-                if let Some(h) = hot_posts.iter_mut().find(|h| h.id == post.id) {
-                    h.pushed = true;
-                } else {
-                    hot_posts.push(HotPost {
-                        id: post.id,
-                        first_seen: now,
-                        pushed: true,
-                        attempts: 0,
-                    });
+
+            if send_ok {
+                if has_score_fav_filter {
+                    next_state.record_pushed(post.id, now);
                 }
-            } else if let Some(h) = hot_posts.iter_mut().find(|h| h.id == post.id) {
-                h.attempts = h.attempts.saturating_add(1);
-                if h.attempts >= MAX_GRACE_SEND_ATTEMPTS {
-                    h.pushed = true;
-                }
+            } else if self.max_retry_count > 0 {
+                next_state
+                    .pending_queue
+                    .extend(sendable[idx..].iter().map(|p| Self::post_to_queued(p)));
+                next_state.retry_count = 1;
+                break;
             } else {
-                hot_posts.push(HotPost {
-                    id: post.id,
-                    first_seen: now,
-                    pushed: false,
-                    attempts: 1,
-                });
-            }
-            sleep(Duration::from_millis(INTER_SUBSCRIPTION_DELAY_MS)).await;
-        }
-
-        for post in &candidate_posts {
-            // Only add NEW posts to the score/fav grace window if they fail
-            // *transient* (ripening) filters. Posts that fail PERMANENT filters
-            // (rating / excluded tags) can never become eligible, and tracking
-            // them in `hot_posts` would pin `min_hot.saturating_sub(1)` and
-            // hold the cursor back for the entire grace window — increasing
-            // the chance of hitting `MAX_FETCH_PAGES` and skipping posts.
-            // Existing `hot_posts` entries are preserved unconditionally
-            // because they may already be ripening.
-            if !filtered_set.contains(&post.id)
-                && !hot_all_ids.contains(&post.id)
-                && self.passes_permanent_filters(subscription, chat, post)
-            {
-                hot_posts.push(HotPost {
-                    id: post.id,
-                    first_seen: now,
-                    pushed: false,
-                    attempts: 0,
-                });
-                hot_all_ids.insert(post.id);
+                warn!(
+                    "Retry disabled (max_retry_count={}), abandoning failed booru post {} for sub {} chat {}",
+                    self.max_retry_count, post.id, subscription.id, chat_id
+                );
+                if has_score_fav_filter {
+                    next_state.record_pushed(post.id, now);
+                }
+                next_state
+                    .pending_queue
+                    .extend(sendable[idx + 1..].iter().map(|p| Self::post_to_queued(p)));
+                break;
             }
         }
 
-        // Cap eviction: drop oldest by first_seen, but advance latest_id past any
-        // dropped pushed entries to prevent re-push if API still returns them.
-        if hot_posts.len() > self.booru_config.hot_posts_cap {
-            hot_posts.sort_by_key(|h| h.first_seen);
-            let drop = hot_posts.len() - self.booru_config.hot_posts_cap;
-            let evicted: Vec<HotPost> = hot_posts.drain(0..drop).collect();
-            let evicted_pushed_max = evicted
-                .iter()
-                .filter(|h| h.pushed)
-                .map(|h| h.id)
-                .max()
-                .unwrap_or(0);
-            latest_id = latest_id.max(evicted_pushed_max);
+        if has_score_fav_filter {
+            next_state.gc_and_cap_pushed(grace_cutoff, self.booru_config.hot_posts_cap);
         }
 
-        let new_latest_id = if let Some(min_hot) = hot_posts.iter().map(|h| h.id).min() {
-            min_hot.saturating_sub(1).max(latest_id)
+        if has_existing_state && next_state == prev_state {
+            Ok(None)
         } else {
-            posts
-                .iter()
-                .map(|p| p.id)
-                .max()
-                .unwrap_or(latest_id)
-                .max(latest_id)
-        };
-
-        Ok(Some(BooruTagState {
-            latest_post_id: new_latest_id,
-            pending_queue: Vec::new(),
-            retry_count: 0,
-            hot_posts,
-        }))
+            Ok(Some(next_state))
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn drain_pending_queue(
         &self,
         subscription: &crate::db::entities::subscriptions::Model,
         chat: &crate::db::entities::chats::Model,
         state: &BooruTagState,
+        has_score_fav_filter: bool,
         site_name: &str,
         base_url: &str,
         engine_type: booru_client::BooruEngineType,
     ) -> Result<Option<BooruTagState>> {
         let chat_id = ChatId(subscription.chat_id);
+        let now = Utc::now();
+        let grace_cutoff =
+            now - chrono::Duration::hours(self.booru_config.grace_window_hours as i64);
+        let mut next_state = state.clone();
 
-        // Check retry limit: max_retry_count <= 0 means retry disabled
-        if state.should_abandon_queue(self.max_retry_count) {
-            if self.max_retry_count <= 0 {
-                warn!(
-                    "Retry disabled (max_retry_count={}), clearing pending queue for booru sub {} chat {}",
-                    self.max_retry_count, subscription.id, chat_id
-                );
-            } else {
-                warn!(
-                    "Max retry count reached for booru sub {} chat {}, clearing queue",
-                    subscription.id, chat_id
-                );
+        let finish_front = |state: &mut BooruTagState| {
+            let front = state.pending_queue.remove(0);
+            state.retry_count = 0;
+            if has_score_fav_filter {
+                state.record_pushed(front.id, now);
+                state.gc_and_cap_pushed(grace_cutoff, self.booru_config.hot_posts_cap);
             }
-            return Ok(Some(BooruTagState::cleared(state.latest_post_id)));
+        };
+
+        if next_state.should_abandon_front(self.max_retry_count) {
+            warn!(
+                "Abandoning queued booru post {} for sub {} chat {} (failed attempts {}, max_retry_count={})",
+                next_state.pending_queue[0].id,
+                subscription.id,
+                chat_id,
+                next_state.retry_count,
+                self.max_retry_count
+            );
+            finish_front(&mut next_state);
+            return Ok(Some(next_state));
         }
 
-        let first = &state.pending_queue[0];
+        let first = &next_state.pending_queue[0];
         let image_urls = queued_booru_post_image_urls(first);
 
         if image_urls.is_empty() {
@@ -532,7 +448,8 @@ impl BooruEngine {
                 "No image URL for queued booru post {} (sub {} chat {}), removing from queue",
                 first.id, subscription.id, chat_id
             );
-            return Ok(Some(state.popped_front()));
+            finish_front(&mut next_state);
+            return Ok(Some(next_state));
         }
 
         let caption_text = caption::build_booru_caption(
@@ -575,9 +492,388 @@ impl BooruEngine {
             )
             .await;
 
-            Ok(Some(state.popped_front()))
-        } else {
-            Ok(Some(state.with_retry_increment()))
+            finish_front(&mut next_state);
+            return Ok(Some(next_state));
         }
+
+        let new_retry_count = next_state.retry_count.saturating_add(1);
+        if self.max_retry_count <= 0 || i32::from(new_retry_count) > self.max_retry_count {
+            warn!(
+                "Abandoning queued booru post {} for sub {} chat {} after {} failed attempt(s) (max_retry_count={})",
+                next_state.pending_queue[0].id,
+                subscription.id,
+                chat_id,
+                new_retry_count,
+                self.max_retry_count
+            );
+            finish_front(&mut next_state);
+        } else {
+            next_state.retry_count = new_retry_count;
+        }
+        Ok(Some(next_state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::FileCacheManager;
+    use crate::db::types::{PushedBooruPost, TagFilter};
+    use crate::pixiv::downloader::Downloader;
+    use booru_client::BooruEngineType;
+    use chrono::Duration as ChronoDuration;
+    use migration::MigratorTrait;
+    use sea_orm::{ConnectionTrait, Database};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use teloxide::adaptors::throttle::Limits;
+    use teloxide::Bot;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct DynamicPostsResponder {
+        calls: Arc<AtomicUsize>,
+        posts_json: Arc<Mutex<serde_json::Value>>,
+    }
+
+    impl Respond for DynamicPostsResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = self.posts_json.lock().unwrap().clone();
+            ResponseTemplate::new(200).set_body_json(body)
+        }
+    }
+
+    fn danbooru_post_json(
+        id: u64,
+        score: i32,
+        host: &str,
+        created_at: DateTime<Utc>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "tag_string": "1girl",
+            "score": score,
+            "fav_count": score,
+            "file_url": format!("{host}/files/{id}.jpg"),
+            "large_file_url": format!("{host}/samples/{id}.jpg"),
+            "rating": "g",
+            "image_width": 800,
+            "image_height": 600,
+            "created_at": created_at.to_rfc3339(),
+        })
+    }
+
+    async fn setup_booru_fixture(
+        server_uri: &str,
+        cache_dir: &std::path::Path,
+        max_retry_count: i32,
+    ) -> (
+        Arc<Repo>,
+        BooruEngine,
+        crate::db::entities::tasks::Model,
+        crate::db::entities::subscriptions::Model,
+    ) {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared("PRAGMA foreign_keys=ON")
+            .await
+            .unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+        let repo = Arc::new(Repo::new(db));
+        repo.upsert_chat(42, "private".to_string(), None, true, Default::default())
+            .await
+            .unwrap();
+
+        let filter = BooruFilter::new(Some(50), None, Vec::new());
+        let task_key = BooruTaskKey::new_tag("danbooru", "1girl", &filter);
+        let task = repo
+            .get_or_create_task(TaskType::BooruTag, task_key.to_task_value(), None)
+            .await
+            .unwrap();
+        let sub = repo
+            .upsert_booru_subscription(42, task.id, TagFilter::default(), Some(filter))
+            .await
+            .unwrap();
+
+        let site_cfg = BooruSiteConfig {
+            name: "danbooru".to_string(),
+            engine_type: BooruEngineType::Danbooru,
+            base_url: server_uri.to_string(),
+            username: None,
+            api_key: None,
+            min_interval_sec: 1800,
+            max_interval_sec: 3600,
+            page_limit: 20,
+            bypass: None,
+        };
+        let registry = BooruSiteRegistry::from_configs(&[site_cfg]);
+        let notifier = Notifier::new(
+            Bot::new("fake_token")
+                .set_api_url(url::Url::parse(server_uri).unwrap())
+                .throttle(Limits::default()),
+            Arc::new(Downloader::new(
+                reqwest::Client::new(),
+                FileCacheManager::new(cache_dir, 7),
+            )),
+        );
+        let engine = BooruEngine::new(
+            Arc::clone(&repo),
+            notifier,
+            30,
+            max_retry_count,
+            registry,
+            Arc::new(BooruConfig::default()),
+        );
+        (repo, engine, task, sub)
+    }
+
+    #[tokio::test]
+    async fn score_filtered_handles_first_run_overflow_drain_and_late_ripening() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let now = Utc::now();
+
+        let api_calls = Arc::new(AtomicUsize::new(0));
+        let posts_json = Arc::new(Mutex::new(serde_json::json!([
+            danbooru_post_json(105, 80, &server.uri(), now - ChronoDuration::hours(1)),
+            danbooru_post_json(104, 80, &server.uri(), now - ChronoDuration::hours(2)),
+            danbooru_post_json(103, 80, &server.uri(), now - ChronoDuration::hours(3)),
+        ])));
+        Mock::given(method("GET"))
+            .and(path("/posts.json"))
+            .respond_with(DynamicPostsResponder {
+                calls: Arc::clone(&api_calls),
+                posts_json: Arc::clone(&posts_json),
+            })
+            .mount(&server)
+            .await;
+
+        let fetched_images = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fetched_images_clone = Arc::clone(&fetched_images);
+        Mock::given(method("GET"))
+            .and(path_regex("^/(files|samples)/.*\\.jpg$"))
+            .respond_with(move |req: &Request| {
+                fetched_images_clone
+                    .lock()
+                    .unwrap()
+                    .push(req.url.path().to_string());
+                ResponseTemplate::new(200).set_body_bytes(b"img".to_vec())
+            })
+            .mount(&server)
+            .await;
+
+        let msg_seq = Arc::new(AtomicUsize::new(1000));
+        Mock::given(path("/botfake_token/SendPhoto"))
+            .respond_with(move |_req: &Request| {
+                let id = msg_seq.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true,
+                    "result": {"message_id": id, "date": 1700000000, "chat": {"id": 42, "type": "private"}}
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let (repo, engine, task, _) = setup_booru_fixture(&server.uri(), dir.path(), 3).await;
+
+        // Tick 1 (first run): sends only the single newest post (105) and anchors floor at 105.
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        let sub_after_t1 = repo
+            .get_subscription_by_chat_task(42, task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let state_t1 = booru_tag_subscription_state(&sub_after_t1).unwrap();
+        assert_eq!(state_t1.latest_post_id, 105);
+        assert!(state_t1.pending_queue.is_empty());
+        assert_eq!(
+            fetched_images.lock().unwrap().as_slice(),
+            ["/files/105.jpg"]
+        );
+
+        // Tick 2 (overflow: 7 qualifying posts > MAX_GRACE_PUSH_PER_TICK=5):
+        // sends 5 oldest (111..=115), queues overflow (116, 117), keeps floor at 105.
+        *posts_json.lock().unwrap() = serde_json::json!([
+            danbooru_post_json(117, 60, &server.uri(), now - ChronoDuration::minutes(10)),
+            danbooru_post_json(116, 60, &server.uri(), now - ChronoDuration::minutes(20)),
+            danbooru_post_json(115, 60, &server.uri(), now - ChronoDuration::minutes(30)),
+            danbooru_post_json(114, 60, &server.uri(), now - ChronoDuration::minutes(40)),
+            danbooru_post_json(113, 60, &server.uri(), now - ChronoDuration::minutes(50)),
+            danbooru_post_json(112, 60, &server.uri(), now - ChronoDuration::minutes(60)),
+            danbooru_post_json(111, 60, &server.uri(), now - ChronoDuration::minutes(70)),
+            danbooru_post_json(105, 80, &server.uri(), now - ChronoDuration::hours(2)),
+        ]);
+        fetched_images.lock().unwrap().clear();
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        let sub_after_t2 = repo
+            .get_subscription_by_chat_task(42, task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let state_t2 = booru_tag_subscription_state(&sub_after_t2).unwrap();
+        assert_eq!(state_t2.latest_post_id, 105);
+        let queued_ids: Vec<u64> = state_t2.pending_queue.iter().map(|p| p.id).collect();
+        assert_eq!(queued_ids, vec![116, 117]);
+        let pushed_ids_t2: Vec<u64> = state_t2.pushed_posts.iter().map(|p| p.id).collect();
+        assert_eq!(pushed_ids_t2, vec![111, 112, 113, 114, 115]);
+
+        // Ticks 3 & 4 (drain): all_pending skips API fetch completely and drains 116 then 117.
+        let calls_before_drain = api_calls.load(Ordering::SeqCst);
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        assert_eq!(api_calls.load(Ordering::SeqCst), calls_before_drain);
+        let sub_after_drain = repo
+            .get_subscription_by_chat_task(42, task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let state_drain = booru_tag_subscription_state(&sub_after_drain).unwrap();
+        assert!(state_drain.pending_queue.is_empty());
+        let mut drained_pushed_ids: Vec<u64> =
+            state_drain.pushed_posts.iter().map(|p| p.id).collect();
+        drained_pushed_ids.sort_unstable();
+        assert_eq!(drained_pushed_ids, vec![111, 112, 113, 114, 115, 116, 117]);
+
+        // Tick 5 (late-ripening older-ID post 108 between floor 105 and pushed 111..117):
+        // must deliver ONLY 108 with zero duplicates.
+        *posts_json.lock().unwrap() = serde_json::json!([
+            danbooru_post_json(117, 60, &server.uri(), now - ChronoDuration::minutes(10)),
+            danbooru_post_json(111, 60, &server.uri(), now - ChronoDuration::minutes(70)),
+            danbooru_post_json(108, 55, &server.uri(), now - ChronoDuration::minutes(90)),
+            danbooru_post_json(105, 80, &server.uri(), now - ChronoDuration::hours(2)),
+        ]);
+        fetched_images.lock().unwrap().clear();
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        assert_eq!(
+            fetched_images.lock().unwrap().as_slice(),
+            ["/files/108.jpg"]
+        );
+    }
+
+    #[tokio::test]
+    async fn score_filtered_drain_failure_records_terminal_and_preserves_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let now = Utc::now();
+
+        let api_calls = Arc::new(AtomicUsize::new(0));
+        let posts_json = Arc::new(Mutex::new(serde_json::json!([
+            danbooru_post_json(202, 70, &server.uri(), now - ChronoDuration::minutes(10)),
+            danbooru_post_json(201, 70, &server.uri(), now - ChronoDuration::minutes(20)),
+            danbooru_post_json(200, 70, &server.uri(), now - ChronoDuration::minutes(30)),
+            danbooru_post_json(199, 70, &server.uri(), now - ChronoDuration::hours(1)),
+        ])));
+        Mock::given(method("GET"))
+            .and(path("/posts.json"))
+            .respond_with(DynamicPostsResponder {
+                calls: Arc::clone(&api_calls),
+                posts_json: Arc::clone(&posts_json),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/(files|samples)/201\\.jpg$"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/(files|samples)/202\\.jpg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"img".to_vec()))
+            .mount(&server)
+            .await;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let sends_clone = Arc::clone(&sends);
+        Mock::given(path("/botfake_token/SendPhoto"))
+            .respond_with(move |_req: &Request| {
+                let n = sends_clone.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true,
+                    "result": {"message_id": 2000 + n, "date": 1700000000, "chat": {"id": 42, "type": "private"}}
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let (repo, engine, task, sub) = setup_booru_fixture(&server.uri(), dir.path(), 1).await;
+
+        let mk_queued = |id: u64| QueuedBooruPost {
+            id,
+            tags: "1girl".to_string(),
+            score: 70,
+            fav_count: 70,
+            file_url: Some(format!("{}/files/{id}.jpg", server.uri())),
+            sample_url: Some(format!("{}/samples/{id}.jpg", server.uri())),
+            jpeg_url: None,
+            preview_url: None,
+            rating: "g".to_string(),
+            width: 800,
+            height: 600,
+            source: None,
+        };
+        repo.update_subscription_latest_data(
+            sub.id,
+            Some(SubscriptionState::BooruTag(BooruTagState {
+                latest_post_id: 199,
+                pending_queue: vec![mk_queued(201), mk_queued(202)],
+                retry_count: 0,
+                pushed_posts: vec![PushedBooruPost {
+                    id: 200,
+                    pushed_at: now - ChronoDuration::minutes(30),
+                }],
+            })),
+        )
+        .await
+        .unwrap();
+
+        // Drain tick 1: 201 fails first attempt -> retry_count=1, 202 and pushed_posts[200] preserved.
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        let s1 = booru_tag_subscription_state(
+            &repo
+                .get_subscription_by_chat_task(42, task.id)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s1.retry_count, 1);
+        assert_eq!(s1.pending_queue.len(), 2);
+
+        // Drain tick 2: 201 fails retry 1 (> max_retry_count=1) -> 201 abandoned AND recorded in
+        // pushed_posts (preserving 200), 202 remains queued with retry_count=0.
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        let s2 = booru_tag_subscription_state(
+            &repo
+                .get_subscription_by_chat_task(42, task.id)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s2.retry_count, 0);
+        assert_eq!(
+            s2.pending_queue.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![202]
+        );
+        assert!(s2.pushed_posts.iter().any(|p| p.id == 200));
+        assert!(s2.pushed_posts.iter().any(|p| p.id == 201));
+
+        // Drain tick 3: 202 succeeds and is recorded in pushed_posts.
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+
+        // Next poll tick: API still returns 200, 201, 202 -> none are re-pushed or re-retried.
+        engine.execute_booru_tag_task(&task).await.unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        let s4 = booru_tag_subscription_state(
+            &repo
+                .get_subscription_by_chat_task(42, task.id)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(s4.pending_queue.is_empty());
+        server.verify().await;
     }
 }

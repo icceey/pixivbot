@@ -30,41 +30,80 @@ pub struct RankingState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingIllust {
     pub illust_id: u64,
-    pub sent_pages: Vec<usize>,
-    pub total_pages: usize,
+    #[serde(default)]
     pub retry_count: u8,
 }
 
 /// State for booru tag subscriptions.
 ///
-/// Tracks the latest seen post ID and maintains a queue for empty-tag subscriptions.
+/// Tracks the floor post ID (`latest_post_id`), a drain-first `pending_queue`
+/// for overflow pacing and send retries, and a bounded dedupe log (`pushed_posts`)
+/// for score/fav-filtered subscriptions whose floor cursor lags behind the grace window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "BooruTagStateWire")]
 pub struct BooruTagState {
-    /// The latest post ID that has been processed
+    /// Floor post ID: posts with `id <= latest_post_id` are already settled.
     pub latest_post_id: u64,
-    /// Queue of posts waiting to be sent (for empty-tag "subscribe to all" mode).
-    /// Uses drain-first model: posts are drained from front before polling for new ones.
+    /// Drain-first queue of posts waiting to be sent or retried.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_queue: Vec<QueuedBooruPost>,
-    /// Retry count for failed pushes
+    /// Failed send attempts for `pending_queue[0]` (`0` means not yet attempted).
     #[serde(default)]
     pub retry_count: u8,
-    /// Posts below filter threshold awaiting fav/score ripening. GC uses local `first_seen`
-    /// (not server `created_at`) for uniform behaviour across Danbooru/Moebooru/Gelbooru.
+    /// Recently pushed or abandoned post IDs strictly above `latest_post_id`
+    /// within the score/fav grace window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hot_posts: Vec<HotPost>,
+    pub pushed_posts: Vec<PushedBooruPost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HotPost {
+pub struct PushedBooruPost {
     pub id: u64,
-    pub first_seen: DateTime<Utc>,
-    /// `true` once pushed; dedup within grace window while cursor is held back.
+    pub pushed_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct BooruTagStateWire {
+    latest_post_id: u64,
     #[serde(default)]
-    pub pushed: bool,
-    /// Send-failure counter; abandons after threshold to prevent infinite retries.
+    pending_queue: Vec<QueuedBooruPost>,
     #[serde(default)]
-    pub attempts: u8,
+    retry_count: u8,
+    #[serde(default)]
+    pushed_posts: Vec<PushedBooruPost>,
+    // Legacy compatibility: older persisted rows stored pushed and unripened
+    // entries in `hot_posts`. Retain `pushed == true` entries so upgrades never
+    // re-push already-delivered or abandoned posts.
+    #[serde(default)]
+    hot_posts: Vec<LegacyHotPost>,
+}
+
+#[derive(Deserialize)]
+struct LegacyHotPost {
+    id: u64,
+    first_seen: DateTime<Utc>,
+    #[serde(default)]
+    pushed: bool,
+}
+
+impl From<BooruTagStateWire> for BooruTagState {
+    fn from(wire: BooruTagStateWire) -> Self {
+        let mut pushed_posts = wire.pushed_posts;
+        for legacy in wire.hot_posts {
+            if legacy.pushed && !pushed_posts.iter().any(|p| p.id == legacy.id) {
+                pushed_posts.push(PushedBooruPost {
+                    id: legacy.id,
+                    pushed_at: legacy.first_seen,
+                });
+            }
+        }
+        Self {
+            latest_post_id: wire.latest_post_id,
+            pending_queue: wire.pending_queue,
+            retry_count: wire.retry_count,
+            pushed_posts,
+        }
+    }
 }
 
 impl BooruTagState {
@@ -73,36 +112,56 @@ impl BooruTagState {
             latest_post_id,
             pending_queue: Vec::new(),
             retry_count: 0,
-            hot_posts: Vec::new(),
+            pushed_posts: Vec::new(),
         }
     }
 
-    /// Create state with the front item removed from the queue (successful send or skip).
-    ///
-    /// Panics if the queue is empty.
-    pub fn popped_front(&self) -> Self {
-        Self {
-            latest_post_id: self.latest_post_id,
-            pending_queue: self.pending_queue[1..].to_vec(),
-            retry_count: 0,
-            hot_posts: self.hot_posts.clone(),
+    /// Whether the front queued post has already failed and exceeded the retry budget.
+    /// Unattempted overflow posts (`retry_count == 0`) are never abandoned upfront.
+    pub fn should_abandon_front(&self, max_retry_count: i32) -> bool {
+        self.retry_count > 0
+            && (max_retry_count <= 0 || i32::from(self.retry_count) > max_retry_count)
+    }
+
+    pub fn record_pushed(&mut self, post_id: u64, pushed_at: DateTime<Utc>) {
+        if post_id <= self.latest_post_id {
+            return;
+        }
+        if let Some(existing) = self.pushed_posts.iter_mut().find(|p| p.id == post_id) {
+            existing.pushed_at = pushed_at;
+        } else {
+            self.pushed_posts.push(PushedBooruPost {
+                id: post_id,
+                pushed_at,
+            });
         }
     }
 
-    /// Create state with retry count incremented (failed send).
-    pub fn with_retry_increment(&self) -> Self {
-        Self {
-            latest_post_id: self.latest_post_id,
-            pending_queue: self.pending_queue.clone(),
-            retry_count: self.retry_count.saturating_add(1),
-            hot_posts: self.hot_posts.clone(),
-        }
-    }
+    /// Expire entries older than `cutoff` and trim to `cap` by evicting the lowest IDs,
+    /// advancing `latest_post_id` past every evicted entry so none can be re-pushed.
+    pub fn gc_and_cap_pushed(&mut self, cutoff: DateTime<Utc>, cap: usize) {
+        let mut max_evicted = 0u64;
+        self.pushed_posts.retain(|entry| {
+            if entry.pushed_at < cutoff {
+                max_evicted = max_evicted.max(entry.id);
+                false
+            } else {
+                true
+            }
+        });
+        self.latest_post_id = self.latest_post_id.max(max_evicted);
+        self.pushed_posts
+            .retain(|entry| entry.id > self.latest_post_id);
 
-    /// Determine whether the pending queue should be abandoned.
-    /// Returns `true` if retry is disabled (`max_retry_count <= 0`) or retry limit is exhausted.
-    pub fn should_abandon_queue(&self, max_retry_count: i32) -> bool {
-        max_retry_count <= 0 || (self.retry_count as i32) >= max_retry_count
+        if self.pushed_posts.len() > cap {
+            self.pushed_posts.sort_by_key(|entry| entry.id);
+            let drop_count = self.pushed_posts.len() - cap;
+            if let Some(last_evicted) = self.pushed_posts.drain(0..drop_count).next_back() {
+                self.latest_post_id = self.latest_post_id.max(last_evicted.id);
+            }
+            self.pushed_posts
+                .retain(|entry| entry.id > self.latest_post_id);
+        }
     }
 }
 
@@ -125,7 +184,7 @@ pub struct BooruRankingState {
     pub retry_count: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_post: Option<QueuedBooruPost>,
-    /// Per-post send-failure counters; abandons after threshold (mirrors HotPost.attempts).
+    /// Per-post send-failure counters; abandons after threshold to prevent infinite retries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_attempts: Vec<(u64, u8)>,
 }
@@ -216,4 +275,112 @@ pub struct QueuedBooruPost {
     pub width: u32,
     pub height: u32,
     pub source: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn legacy_persisted_states_deserialize_compatibly() {
+        let legacy_author: SubscriptionState = serde_json::from_str(
+            r#"{
+                "type": "Author",
+                "state": {
+                    "latest_illust_id": 90,
+                    "pending_illust": {
+                        "illust_id": 95,
+                        "sent_pages": [0, 1],
+                        "total_pages": 4,
+                        "retry_count": 2
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_author,
+            SubscriptionState::Author(AuthorState {
+                latest_illust_id: 90,
+                pending_illust: Some(PendingIllust {
+                    illust_id: 95,
+                    retry_count: 2,
+                }),
+            })
+        );
+
+        let pushed_at = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let legacy_booru: SubscriptionState = serde_json::from_str(
+            r#"{
+                "type": "BooruTag",
+                "state": {
+                    "latest_post_id": 999,
+                    "pending_queue": [],
+                    "retry_count": 0,
+                    "hot_posts": [
+                        {"id": 1005, "first_seen": "2026-12-25T10:00:00Z", "pushed": true, "attempts": 0},
+                        {"id": 1003, "first_seen": "2026-12-25T11:00:00Z", "pushed": false, "attempts": 1}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_booru,
+            SubscriptionState::BooruTag(BooruTagState {
+                latest_post_id: 999,
+                pending_queue: Vec::new(),
+                retry_count: 0,
+                pushed_posts: vec![PushedBooruPost {
+                    id: 1005,
+                    pushed_at,
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn booru_tag_gc_and_cap_evicts_lowest_ids_and_advances_floor() {
+        let now = Utc::now();
+        let cutoff = now - Duration::hours(48);
+        let mut state = BooruTagState {
+            latest_post_id: 100,
+            pending_queue: Vec::new(),
+            retry_count: 0,
+            pushed_posts: vec![
+                // Expired high ID advances floor past itself and lower live ID 102.
+                PushedBooruPost {
+                    id: 105,
+                    pushed_at: cutoff - Duration::minutes(1),
+                },
+                PushedBooruPost {
+                    id: 102,
+                    pushed_at: now - Duration::hours(1),
+                },
+                PushedBooruPost {
+                    id: 112,
+                    pushed_at: now - Duration::hours(10),
+                },
+                PushedBooruPost {
+                    id: 108,
+                    pushed_at: now - Duration::hours(2),
+                },
+                PushedBooruPost {
+                    id: 115,
+                    pushed_at: now - Duration::hours(1),
+                },
+            ],
+        };
+
+        state.gc_and_cap_pushed(cutoff, 2);
+
+        // Cap=2 evicts lowest live ID above 105 (108), keeping 112 and 115 protected
+        // while advancing latest_post_id only to 108 so late-ripening 109..111 remain eligible.
+        assert_eq!(state.latest_post_id, 108);
+        let kept_ids: Vec<u64> = state.pushed_posts.iter().map(|p| p.id).collect();
+        assert_eq!(kept_ids, vec![112, 115]);
+    }
 }

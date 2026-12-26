@@ -563,20 +563,18 @@ async fn existing_author_history_preserves_partial_work_and_excludes_rankings() 
         .upsert_subscription(42, author_task.id, TagFilter::default())
         .await
         .unwrap();
-    repo.update_subscription_latest_data(
-        author_sub.id,
-        Some(SubscriptionState::Author(AuthorState {
-            latest_illust_id: 9,
-            pending_illust: Some(PendingIllust {
-                illust_id: 10,
-                sent_pages: vec![0],
-                total_pages: 2,
-                retry_count: 1,
-            }),
-        })),
-    )
-    .await
-    .unwrap();
+    repo.db()
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "UPDATE subscriptions SET latest_data = ? WHERE id = ?",
+            [
+                r#"{"type":"Author","state":{"latest_illust_id":9,"pending_illust":{"illust_id":10,"sent_pages":[0],"total_pages":2,"retry_count":1}}}"#
+                    .into(),
+                author_sub.id.into(),
+            ],
+        ))
+        .await
+        .unwrap();
     repo.save_message(42, 200, author_sub.id, Some(10))
         .await
         .unwrap();
@@ -702,8 +700,6 @@ async fn expired_history_waits_for_pending_deliveries_and_author_checkpoints() {
         latest_illust_id: 9,
         pending_illust: Some(PendingIllust {
             illust_id: 10,
-            sent_pages: vec![0],
-            total_pages: 2,
             retry_count: 1,
         }),
     };

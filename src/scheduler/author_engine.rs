@@ -47,7 +47,8 @@ impl AuthorEngine {
             tick_interval_sec: config.tick_interval_sec,
             min_task_interval_sec: config.min_task_interval_sec,
             max_task_interval_sec: config.max_task_interval_sec,
-            max_retry_count: config.max_retry_count,
+            // Clamp to u8 range since PendingIllust::retry_count is u8.
+            max_retry_count: config.max_retry_count.min(i32::from(u8::MAX)),
             image_size: config.image_size,
         }
     }
@@ -211,36 +212,77 @@ impl AuthorEngine {
         }
     }
 
-    fn pending_retry_state(
-        latest_illust_id: u64,
-        pending: &PendingIllust,
-        retry_count: u8,
+    fn resolve_push_result(
+        &self,
+        chat_id: ChatId,
+        base_latest_id: u64,
+        prior_retry_count: Option<u8>,
+        push_result: PushResult,
     ) -> AuthorState {
-        AuthorState {
-            latest_illust_id,
-            pending_illust: Some(PendingIllust {
-                illust_id: pending.illust_id,
-                sent_pages: pending.sent_pages.clone(),
-                total_pages: pending.total_pages,
-                retry_count,
-            }),
-        }
-    }
-
-    fn partial_push_state(
-        latest_illust_id: u64,
-        illust_id: u64,
-        sent_pages: Vec<usize>,
-        total_pages: usize,
-        retry_count: u8,
-    ) -> AuthorState {
-        AuthorState {
-            latest_illust_id,
-            pending_illust: Some(PendingIllust {
+        match push_result {
+            PushResult::Success { illust_id } => {
+                if prior_retry_count.is_some() {
+                    info!(
+                        "✅ Completed pending illust {} for chat {}",
+                        illust_id, chat_id
+                    );
+                } else {
+                    info!(
+                        "✅ Successfully sent illust {} to chat {}",
+                        illust_id, chat_id
+                    );
+                }
+                Self::clear_pending_state(base_latest_id.max(illust_id))
+            }
+            PushResult::Partial {
                 illust_id,
                 sent_pages,
                 total_pages,
-                retry_count,
+            } => {
+                warn!(
+                    "⚠️  Partially sent illust {} to chat {} ({}/{} pages)",
+                    illust_id,
+                    chat_id,
+                    sent_pages.len(),
+                    total_pages
+                );
+                self.retry_or_abandon(chat_id, base_latest_id, illust_id, prior_retry_count)
+            }
+            PushResult::Failure { illust_id } => {
+                error!("❌ Failed to send illust {} to chat {}", illust_id, chat_id);
+                self.retry_or_abandon(chat_id, base_latest_id, illust_id, prior_retry_count)
+            }
+        }
+    }
+
+    fn retry_or_abandon(
+        &self,
+        chat_id: ChatId,
+        base_latest_id: u64,
+        illust_id: u64,
+        prior_retry_count: Option<u8>,
+    ) -> AuthorState {
+        let next_retry_count = prior_retry_count.map_or(0, |count| count.saturating_add(1));
+        if self.max_retry_count <= 0 || i32::from(next_retry_count) >= self.max_retry_count {
+            warn!(
+                "Abandoning illust {} for chat {} (retries {}/{})",
+                illust_id, chat_id, next_retry_count, self.max_retry_count
+            );
+            return Self::clear_pending_state(base_latest_id.max(illust_id));
+        }
+
+        info!(
+            "Scheduling retry {}/{} for illust {} (chat {})",
+            next_retry_count.saturating_add(1),
+            self.max_retry_count,
+            illust_id,
+            chat_id
+        );
+        AuthorState {
+            latest_illust_id: base_latest_id,
+            pending_illust: Some(PendingIllust {
+                illust_id,
+                retry_count: next_retry_count,
             }),
         }
     }
@@ -258,7 +300,9 @@ impl AuthorEngine {
         if let Some(ref state) = ctx.subscription_state {
             if let Some(ref pending) = state.pending_illust {
                 // Handle pending first (retry incomplete push)
-                return self.handle_existing_pending(ctx, illusts, pending).await;
+                return self
+                    .handle_existing_pending(ctx, illusts, state, pending)
+                    .await;
             }
         }
 
@@ -274,54 +318,37 @@ impl AuthorEngine {
         &self,
         ctx: &AuthorContext<'_>,
         illusts: &[Illust],
+        state: &AuthorState,
         pending: &PendingIllust,
     ) -> Result<Option<AuthorState>> {
         let chat_id = ChatId(ctx.subscription.chat_id);
-        let state = ctx
-            .subscription_state
-            .as_ref()
-            .context("Missing subscription state for pending illust")?;
+        let abandoned_cursor = state.latest_illust_id.max(pending.illust_id);
 
-        // Check retry limit
-        if self.max_retry_count <= 0 {
-            // Retry disabled, abandon immediately
+        if self.max_retry_count <= 0 || i32::from(pending.retry_count) >= self.max_retry_count {
             warn!(
-                "Retry disabled (max_retry_count={}), abandoning pending illust {} for chat {}",
-                self.max_retry_count, pending.illust_id, chat_id
+                "Abandoning pending illust {} for chat {} (retries {}/{})",
+                pending.illust_id, chat_id, pending.retry_count, self.max_retry_count
             );
-            return Ok(Some(Self::clear_pending_state(state.latest_illust_id)));
-        }
-
-        // Compare retry_count (u8) with max_retry_count (i32) safely
-        if (pending.retry_count as i32) >= self.max_retry_count {
-            // Max retries reached, abandon
-            warn!(
-                "Max retry count reached ({}/{}), abandoning pending illust {} for chat {}",
-                pending.retry_count, self.max_retry_count, pending.illust_id, chat_id
-            );
-            return Ok(Some(Self::clear_pending_state(state.latest_illust_id)));
+            return Ok(Some(Self::clear_pending_state(abandoned_cursor)));
         }
 
         // Find the illust in API response
         let Some(illust) = illusts.iter().find(|i| i.id == pending.illust_id) else {
-            // Pending illust not found (deleted or too old), abandon it
             warn!(
                 "Pending illust {} not found in API response, abandoning",
                 pending.illust_id
             );
-            return Ok(Some(Self::clear_pending_state(state.latest_illust_id)));
+            return Ok(Some(Self::clear_pending_state(abandoned_cursor)));
         };
 
         info!(
-            "Resuming pending illust {} ({}/{} pages sent, retry {}/{})",
+            "Resuming pending illust {} for chat {} (retry {}/{})",
             pending.illust_id,
-            pending.sent_pages.len(),
-            pending.total_pages,
-            pending.retry_count,
+            chat_id,
+            pending.retry_count.saturating_add(1),
             self.max_retry_count
         );
 
-        // Send remaining pages
         let push_result = process_illust_push(
             &self.repo,
             &self.notifier,
@@ -333,56 +360,12 @@ impl AuthorEngine {
         )
         .await?;
 
-        // Calculate new state based on result
-        let new_state = match push_result {
-            PushResult::Success { illust_id } => {
-                info!(
-                    "✅ Completed pending illust {} for chat {}",
-                    illust_id, chat_id
-                );
-                Self::clear_pending_state(illust_id)
-            }
-            PushResult::Partial {
-                illust_id,
-                sent_pages,
-                total_pages,
-            } => {
-                warn!(
-                    "⚠️  Partially sent illust {} ({}/{} pages)",
-                    illust_id,
-                    sent_pages.len(),
-                    total_pages
-                );
-                Self::partial_push_state(
-                    state.latest_illust_id,
-                    illust_id,
-                    sent_pages,
-                    total_pages,
-                    pending.retry_count.saturating_add(1),
-                )
-            }
-            PushResult::Failure { illust_id } => {
-                // Use saturating_add to prevent u8 overflow
-                let new_retry_count = pending.retry_count.saturating_add(1);
-                // Check if we should give up after this failure (compare u8 with i32 safely)
-                if self.max_retry_count > 0 && (new_retry_count as i32) >= self.max_retry_count {
-                    error!(
-                        "❌ Failed to send pending illust {} to chat {}, max retries reached ({}/{}), abandoning",
-                        illust_id, chat_id, new_retry_count, self.max_retry_count
-                    );
-                    Self::clear_pending_state(state.latest_illust_id)
-                } else {
-                    error!(
-                        "❌ Failed to send pending illust {} to chat {}, will retry (attempt {}/{})",
-                        illust_id, chat_id, new_retry_count, self.max_retry_count
-                    );
-                    // Increment retry count and keep pending state
-                    Self::pending_retry_state(state.latest_illust_id, pending, new_retry_count)
-                }
-            }
-        };
-
-        Ok(Some(new_state))
+        Ok(Some(self.resolve_push_result(
+            chat_id,
+            state.latest_illust_id,
+            Some(pending.retry_count),
+            push_result,
+        )))
     }
 
     /// Worker: Select and push the oldest new illust
@@ -443,44 +426,357 @@ impl AuthorEngine {
         )
         .await?;
 
-        // Calculate new state based on result
-        let new_state = match push_result {
-            PushResult::Success { illust_id } => {
-                info!(
-                    "✅ Successfully sent illust {} to chat {}",
-                    illust_id, chat_id
-                );
-                Self::clear_pending_state(illust_id)
-            }
-            PushResult::Partial {
-                illust_id,
-                sent_pages,
-                total_pages,
-            } => {
-                warn!(
-                    "⚠️  Partially sent illust {} ({}/{} pages)",
-                    illust_id,
-                    sent_pages.len(),
-                    total_pages
-                );
-                Self::partial_push_state(
-                    last_illust_id.unwrap_or(0),
-                    illust_id,
-                    sent_pages,
-                    total_pages,
-                    0,
-                )
-            }
-            PushResult::Failure { illust_id } => {
-                error!(
-                    "❌ Failed to send illust {} to chat {}, will retry next poll",
-                    illust_id, chat_id
-                );
-                // Don't update state, retry next tick
-                return Ok(None);
-            }
-        };
+        Ok(Some(self.resolve_push_result(
+            chat_id,
+            last_illust_id.unwrap_or(0),
+            None,
+            push_result,
+        )))
+    }
+}
 
-        Ok(Some(new_state))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::FileCacheManager;
+    use crate::config::PixivConfig;
+    use crate::db::types::TagFilter;
+    use crate::pixiv::downloader::Downloader;
+    use chrono::Utc;
+    use migration::MigratorTrait;
+    use sea_orm::{ConnectionTrait, Database};
+    use teloxide::adaptors::throttle::Limits;
+    use teloxide::Bot;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn fixture_illust(id: u64, host: &str, pages: usize) -> Illust {
+        let image = |page| {
+            serde_json::json!({
+                "square_medium": format!("{host}/img/{id}_{page}.jpg"),
+                "medium": format!("{host}/img/{id}_{page}.jpg"),
+                "large": format!("{host}/img/{id}_{page}.jpg"),
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": format!("work-{id}"),
+            "type": "illust",
+            "image_urls": image(0),
+            "caption": "",
+            "restrict": 0,
+            "user": {"id": 1, "name": "artist", "account": "artist"},
+            "tags": [{"name": "test"}],
+            "create_date": Utc::now().to_rfc3339(),
+            "page_count": pages,
+            "width": 100,
+            "height": 100,
+            "sanity_level": 2,
+            "x_restrict": 0,
+            "meta_single_page": {},
+            "meta_pages": (0..pages)
+                .map(|p| serde_json::json!({"image_urls": image(p)}))
+                .collect::<Vec<_>>(),
+            "total_view": 100,
+            "total_bookmarks": 10,
+            "is_bookmarked": false,
+            "visible": true,
+        }))
+        .unwrap()
+    }
+
+    async fn make_engine(
+        repo: Arc<Repo>,
+        server_uri: &str,
+        cache_dir: &std::path::Path,
+        max_retry_count: i32,
+    ) -> AuthorEngine {
+        let notifier = Notifier::new(
+            Bot::new("fake_token")
+                .set_api_url(url::Url::parse(server_uri).unwrap())
+                .throttle(Limits::default()),
+            Arc::new(Downloader::new(
+                reqwest::Client::new(),
+                FileCacheManager::new(cache_dir, 7),
+            )),
+        );
+        let pixiv_client = PixivClient::new(PixivConfig {
+            refresh_token: "unused".to_string(),
+        })
+        .unwrap();
+        AuthorEngine::new(AuthorEngineConfig {
+            repo,
+            pixiv_client,
+            notifier,
+            tick_interval_sec: 30,
+            min_task_interval_sec: 60,
+            max_task_interval_sec: 60,
+            max_retry_count,
+            image_size: pixiv_client::ImageSize::Large,
+        })
+    }
+
+    #[tokio::test]
+    async fn retry_exhaustion_and_first_run_abandon_advance_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared("PRAGMA foreign_keys=ON")
+            .await
+            .unwrap();
+        migration::Migrator::up(&db, None).await.unwrap();
+        let repo = Arc::new(Repo::new(db));
+        let chat = repo
+            .upsert_chat(42, "private".to_string(), None, true, Default::default())
+            .await
+            .unwrap();
+        let task = repo
+            .get_or_create_task(TaskType::Author, "1".to_string(), None)
+            .await
+            .unwrap();
+        let sub = repo
+            .upsert_subscription(chat.id, task.id, TagFilter::default())
+            .await
+            .unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(path("/botfake_token/SendChatAction"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": true})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/img/100_.*"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let engine = make_engine(Arc::clone(&repo), &server.uri(), dir.path(), 2).await;
+        let initial_illusts = vec![
+            fixture_illust(100, &server.uri(), 1),
+            fixture_illust(99, &server.uri(), 1),
+            fixture_illust(98, &server.uri(), 1),
+        ];
+
+        // First-run failure persists pending retry state rather than bypassing max_retry_count.
+        let s1 = engine
+            .process_single_author_sub(
+                &AuthorContext {
+                    subscription: &sub,
+                    chat: chat.clone(),
+                    subscription_state: None,
+                },
+                &initial_illusts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s1,
+            AuthorState {
+                latest_illust_id: 0,
+                pending_illust: Some(PendingIllust {
+                    illust_id: 100,
+                    retry_count: 0,
+                }),
+            }
+        );
+
+        // Retry 1 fails -> retry_count increments to 1.
+        let s2 = engine
+            .process_single_author_sub(
+                &AuthorContext {
+                    subscription: &sub,
+                    chat: chat.clone(),
+                    subscription_state: Some(s1),
+                },
+                &initial_illusts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s2.pending_illust,
+            Some(PendingIllust {
+                illust_id: 100,
+                retry_count: 1,
+            })
+        );
+
+        // Retry 2 exhausts max_retry_count=2 -> clears pending and advances latest_illust_id to 100
+        // so next poll neither re-retries 100 nor replays historical works 99/98.
+        let s3 = engine
+            .process_single_author_sub(
+                &AuthorContext {
+                    subscription: &sub,
+                    chat: chat.clone(),
+                    subscription_state: Some(s2),
+                },
+                &initial_illusts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s3,
+            AuthorState {
+                latest_illust_id: 100,
+                pending_illust: None,
+            }
+        );
+        assert_eq!(
+            engine
+                .process_single_author_sub(
+                    &AuthorContext {
+                        subscription: &sub,
+                        chat: chat.clone(),
+                        subscription_state: Some(s3.clone()),
+                    },
+                    &initial_illusts,
+                )
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Partial push exhaustion (12 pages: first 10-page batch succeeds, second 2-page batch fails)
+        // must also enforce max_retry_count and advance past 101 to unblock 102.
+        Mock::given(method("GET"))
+            .and(path_regex("/img/101_.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"img".to_vec()))
+            .expect(12)
+            .mount(&server)
+            .await;
+        Mock::given(path("/botfake_token/SendMediaGroup"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": [{"message_id": 500, "date": 1700000000, "chat": {"id": 42, "type": "private"}}]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/botfake_token/SendMediaGroup"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let engine_one_retry = make_engine(Arc::clone(&repo), &server.uri(), dir.path(), 1).await;
+        let newer_illusts = vec![
+            fixture_illust(102, &server.uri(), 1),
+            fixture_illust(101, &server.uri(), 12),
+            fixture_illust(100, &server.uri(), 1),
+        ];
+
+        let p1 = engine_one_retry
+            .process_single_author_sub(
+                &AuthorContext {
+                    subscription: &sub,
+                    chat: chat.clone(),
+                    subscription_state: Some(s3),
+                },
+                &newer_illusts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p1,
+            AuthorState {
+                latest_illust_id: 100,
+                pending_illust: Some(PendingIllust {
+                    illust_id: 101,
+                    retry_count: 0,
+                }),
+            }
+        );
+        assert_eq!(
+            repo.pixiv_push_progress(chat.id, 101)
+                .await
+                .unwrap()
+                .sent_pages,
+            (0..10).collect::<Vec<_>>()
+        );
+        // Retry 1 resumes remaining 2 pages from pixiv_push_history, fails, exhausts max_retry_count=1,
+        // and advances latest_illust_id to 101.
+        let p2 = engine_one_retry
+            .process_single_author_sub(
+                &AuthorContext {
+                    subscription: &sub,
+                    chat: chat.clone(),
+                    subscription_state: Some(p1),
+                },
+                &newer_illusts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p2,
+            AuthorState {
+                latest_illust_id: 101,
+                pending_illust: None,
+            }
+        );
+
+        // Missing pending illust (deleted on first run) must advance cursor past pending.illust_id
+        // rather than leaving latest_illust_id at 0.
+        let abandoned_missing = engine_one_retry
+            .process_single_author_sub(
+                &AuthorContext {
+                    subscription: &sub,
+                    chat: chat.clone(),
+                    subscription_state: Some(AuthorState {
+                        latest_illust_id: 0,
+                        pending_illust: Some(PendingIllust {
+                            illust_id: 105,
+                            retry_count: 0,
+                        }),
+                    }),
+                },
+                &newer_illusts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            abandoned_missing,
+            AuthorState {
+                latest_illust_id: 105,
+                pending_illust: None,
+            }
+        );
+
+        // Retry disabled (max_retry_count <= 0) abandons first-attempt failure immediately and advances cursor.
+        let engine_no_retry = make_engine(Arc::clone(&repo), &server.uri(), dir.path(), 0).await;
+        Mock::given(method("GET"))
+            .and(path_regex("/img/102_.*"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let abandoned_immediate = engine_no_retry
+            .process_single_author_sub(
+                &AuthorContext {
+                    subscription: &sub,
+                    chat,
+                    subscription_state: Some(p2),
+                },
+                &newer_illusts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            abandoned_immediate,
+            AuthorState {
+                latest_illust_id: 102,
+                pending_illust: None,
+            }
+        );
+        server.verify().await;
     }
 }
