@@ -261,7 +261,7 @@ impl BotHandler {
                 }
             };
 
-            let _ = self
+            let result = self
                 .notifier
                 .notify_ugoira(
                     chat_id,
@@ -273,12 +273,17 @@ impl BotHandler {
                 )
                 .await;
 
+            if result.is_complete_failure() {
+                bot.send_message(chat_id, format!("❌ 发送动图 {} 失败", illust_id))
+                    .await?;
+            }
+
             return Ok(());
         }
 
         let image_urls = illust.get_all_image_urls_with_size(self.image_size);
 
-        let _ = self
+        let result = self
             .notifier
             .notify_with_images(
                 chat_id,
@@ -289,6 +294,22 @@ impl BotHandler {
                 None,
             )
             .await;
+
+        if result.is_complete_failure() {
+            bot.send_message(chat_id, format!("❌ 发送作品 {} 失败", illust_id))
+                .await?;
+        } else if !result.is_complete_success() {
+            bot.send_message(
+                chat_id,
+                format!(
+                    "⚠️ 作品 {} 部分图片发送失败（已发送 {}/{}）",
+                    illust_id,
+                    result.succeeded_indices.len(),
+                    image_urls.len()
+                ),
+            )
+            .await?;
+        }
 
         Ok(())
     }

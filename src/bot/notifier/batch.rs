@@ -2,9 +2,8 @@ use super::caption::CaptionStrategy;
 use super::{
     BatchSendResult, ContinuationNumbering, DownloadButtonConfig, Notifier, MAX_PER_GROUP,
 };
-use anyhow::Result;
 use teloxide::prelude::*;
-use teloxide::types::{ChatAction, InlineKeyboardMarkup};
+use teloxide::types::ChatAction;
 use tracing::{error, info, warn};
 
 impl Notifier {
@@ -23,46 +22,7 @@ impl Notifier {
             return BatchSendResult::all_failed(0);
         }
 
-        let keyboard = download_config.build_keyboard();
-
-        if total == 1 {
-            let numbering = continuation_numbering
-                .unwrap_or_else(|| ContinuationNumbering::for_item_count(total));
-            let effective_cap = match &caption_strategy {
-                CaptionStrategy::Shared(c) => {
-                    super::caption::shared_batch_caption(*c, 0, 0, numbering)
-                }
-                CaptionStrategy::Individual(cs) => {
-                    super::caption::individual_batch_caption(&cs[0], 0, 0, numbering)
-                }
-            };
-
-            match self
-                .send_single_image(
-                    chat_id,
-                    &image_urls[0],
-                    effective_cap.as_deref(),
-                    has_spoiler,
-                    keyboard,
-                    numbering.first_batch_number > 1,
-                )
-                .await
-            {
-                Ok(msg_id) => {
-                    return BatchSendResult {
-                        succeeded_indices: vec![0],
-                        failed_indices: Vec::new(),
-                        first_message_id: Some(msg_id),
-                    };
-                }
-                Err(e) => {
-                    error!("Single image send failed for chat {}: {:#}", chat_id, e);
-                    return BatchSendResult::all_failed(1);
-                }
-            }
-        }
-
-        info!("Batch processing {} images for chat {}", total, chat_id);
+        info!("Sending {} image(s) for chat {}", total, chat_id);
 
         if let Err(e) = self
             .bot
@@ -75,7 +35,7 @@ impl Notifier {
         let local_paths = match self.downloader.download_all(image_urls).await {
             Ok(paths) => paths,
             Err(e) => {
-                error!("Batch download failed for chat {}: {:#}", chat_id, e);
+                error!("Image download failed for chat {}: {:#}", chat_id, e);
                 return BatchSendResult::all_failed(total);
             }
         };
@@ -83,6 +43,9 @@ impl Notifier {
         let continuation_numbering =
             continuation_numbering.unwrap_or_else(|| ContinuationNumbering::for_item_count(total));
         let total_batches = continuation_numbering.total_batches;
+        let mut single_photo_keyboard = (total == 1)
+            .then(|| download_config.build_keyboard())
+            .flatten();
 
         let mut succeeded = Vec::new();
         let mut failed = Vec::new();
@@ -108,6 +71,7 @@ impl Notifier {
                     path_chunk,
                     &batch_caption_strategy,
                     has_spoiler,
+                    single_photo_keyboard.take(),
                     batch_idx,
                     continuation_numbering,
                     silent,
@@ -152,30 +116,128 @@ impl Notifier {
             first_message_id,
         }
     }
+}
 
-    /// 发送单张图片并返回消息ID
-    pub(super) async fn send_single_image(
-        &self,
-        chat_id: ChatId,
-        image_url: &str,
-        caption: Option<&str>,
-        has_spoiler: bool,
-        keyboard: Option<InlineKeyboardMarkup>,
-        silent: bool,
-    ) -> Result<i32> {
-        info!(
-            "Downloading and sending image to chat {}: {}",
-            chat_id, image_url
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::FileCacheManager;
+    use crate::db::entities::chats;
+    use crate::pixiv::downloader::Downloader;
+    use std::sync::Arc;
+    use teloxide::adaptors::throttle::Limits;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn trailing_single_image_chunk_uses_send_photo_with_continuation_caption() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path_regex("/img/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"img".to_vec()))
+            .expect((MAX_PER_GROUP + 1) as u64)
+            .mount(&server)
+            .await;
+        Mock::given(path("/botfake_token/SendChatAction"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": true})),
+            )
+            .mount(&server)
+            .await;
+
+        let group_messages: Vec<_> = (0..MAX_PER_GROUP)
+            .map(|i| {
+                serde_json::json!({
+                    "message_id": 101 + i as i32,
+                    "date": 1700000000,
+                    "chat": {"id": 42, "type": "private"}
+                })
+            })
+            .collect();
+        Mock::given(path("/botfake_token/SendMediaGroup"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": group_messages})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/botfake_token/SendPhoto"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "message_id": 200,
+                    "date": 1700000000,
+                    "chat": {"id": 42, "type": "private"}
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let notifier = Notifier::new(
+            Bot::new("fake_token")
+                .set_api_url(url::Url::parse(&server.uri()).unwrap())
+                .throttle(Limits::default()),
+            Arc::new(Downloader::new(
+                reqwest::Client::new(),
+                FileCacheManager::new(dir.path().join("cache"), 7),
+            )),
         );
-        if let Err(e) = self
-            .bot
-            .send_chat_action(chat_id, ChatAction::UploadPhoto)
-            .await
-        {
-            warn!("Failed to set chat action for chat {}: {:#}", chat_id, e);
-        }
-        let local_path = self.downloader.download(image_url).await?;
-        self.send_photo_file_with_id(chat_id, &local_path, caption, has_spoiler, keyboard, silent)
-            .await
+
+        let urls: Vec<String> = (0..=MAX_PER_GROUP)
+            .map(|i| format!("{}/img/{}.jpg", server.uri(), i))
+            .collect();
+        let chat = chats::Model {
+            id: 42,
+            r#type: "private".to_string(),
+            title: None,
+            enabled: true,
+            blur_sensitive_tags: false,
+            excluded_tags: Default::default(),
+            sensitive_tags: Default::default(),
+            allow_without_mention: false,
+            created_at: chrono::Utc::now().naive_utc(),
+        };
+        let download_config = DownloadButtonConfig::for_pixiv_chat(999, &chat);
+
+        let result = notifier
+            .notify_with_images(
+                ChatId(42),
+                &urls,
+                Some("base caption"),
+                true,
+                &download_config,
+                None,
+            )
+            .await;
+
+        assert!(result.is_complete_success());
+        assert_eq!(
+            result.succeeded_indices,
+            (0..=MAX_PER_GROUP).collect::<Vec<_>>()
+        );
+        assert_eq!(result.first_message_id, Some(101));
+        server.verify().await;
+
+        let requests = server.received_requests().await.unwrap();
+        let send_photo_req = requests
+            .iter()
+            .find(|req| req.url.path() == "/botfake_token/SendPhoto")
+            .expect("expected SendPhoto request for trailing single-image chunk");
+        let body = String::from_utf8_lossy(&send_photo_req.body);
+        assert!(body.contains("name=\"caption\""), "body: {body}");
+        assert!(body.contains("\\(continued 2/2\\)"), "body: {body}");
+        assert!(body.contains("name=\"parse_mode\""), "body: {body}");
+        assert!(body.contains("MarkdownV2"), "body: {body}");
+        assert!(
+            body.contains("name=\"disable_notification\""),
+            "body: {body}"
+        );
+        assert!(body.contains("name=\"has_spoiler\""), "body: {body}");
+        assert!(!body.contains("name=\"reply_markup\""), "body: {body}");
     }
 }

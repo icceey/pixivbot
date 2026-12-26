@@ -5,8 +5,27 @@ use std::path::{Path, PathBuf};
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, ParseMode};
 
+fn item_caption(
+    strategy: &CaptionStrategy<'_>,
+    item_idx: usize,
+    batch_idx: usize,
+    continuation_numbering: ContinuationNumbering,
+) -> Option<String> {
+    match strategy {
+        CaptionStrategy::Shared(base_cap) => {
+            shared_batch_caption(*base_cap, item_idx, batch_idx, continuation_numbering)
+        }
+        CaptionStrategy::Individual(captions) => individual_batch_caption(
+            &captions[item_idx],
+            item_idx,
+            batch_idx,
+            continuation_numbering,
+        ),
+    }
+}
+
 impl Notifier {
-    /// 底层发送：构建 InputMedia 并调用 API，返回第一条消息的ID
+    /// 底层发送：单图走 sendPhoto，多图走 sendMediaGroup，返回第一条消息的ID
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn send_media_batch(
         &self,
@@ -14,26 +33,33 @@ impl Notifier {
         paths: &[PathBuf],
         strategy: &CaptionStrategy<'_>,
         has_spoiler: bool,
+        keyboard: Option<InlineKeyboardMarkup>,
         batch_idx: usize,
         continuation_numbering: ContinuationNumbering,
         silent: bool,
     ) -> Result<Option<i32>> {
+        if let [path] = paths {
+            let caption_text = item_caption(strategy, 0, batch_idx, continuation_numbering);
+            let msg_id = self
+                .send_photo_file_with_id(
+                    chat_id,
+                    path,
+                    caption_text.as_deref(),
+                    has_spoiler,
+                    keyboard,
+                    silent,
+                )
+                .await?;
+            return Ok(Some(msg_id));
+        }
+
         let media_group: Vec<InputMedia> = paths
             .iter()
             .enumerate()
             .map(|(i, path)| {
                 let mut photo = InputMediaPhoto::new(InputFile::file(path));
 
-                let caption_text = match strategy {
-                    CaptionStrategy::Shared(base_cap) => {
-                        shared_batch_caption(*base_cap, i, batch_idx, continuation_numbering)
-                    }
-                    CaptionStrategy::Individual(captions) => {
-                        individual_batch_caption(&captions[i], i, batch_idx, continuation_numbering)
-                    }
-                };
-
-                if let Some(c) = caption_text {
+                if let Some(c) = item_caption(strategy, i, batch_idx, continuation_numbering) {
                     photo = photo.caption(c).parse_mode(ParseMode::MarkdownV2);
                 }
                 if has_spoiler {
