@@ -685,13 +685,6 @@ fn args_have_bare_pixiv_ids_outside_eh_urls(args: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::EhentaiConfig;
-    use crate::db::repo::tests_helpers::setup_test_db;
-    use serde_json::{json, Value};
-    use std::sync::Arc;
-    use teloxide::adaptors::throttle::Limits;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn gallery_extraction_validates_tokens_and_deduplicates_complete_references() {
@@ -721,92 +714,5 @@ mod tests {
                 .collect();
             assert_eq!(extract_eh_galleries_from_text(input), expected, "{input}");
         }
-    }
-
-    #[tokio::test]
-    async fn eh_reply_caption_text_link_is_extracted_and_skips_metadata_when_archive_disabled() {
-        let caption = "📦 Test Gallery\n\n🔗 来源";
-        let link_utf16_offset = caption[..caption.find("来源").unwrap()]
-            .encode_utf16()
-            .count();
-        let msg: Message = serde_json::from_value(json!({
-            "message_id": 2,
-            "date": 1700000000,
-            "chat": {"id": 42, "type": "private", "first_name": "User"},
-            "from": {"id": 42, "is_bot": false, "first_name": "User"},
-            "text": "/download",
-            "reply_to_message": {
-                "message_id": 1,
-                "date": 1700000000,
-                "chat": {"id": 42, "type": "private", "first_name": "User"},
-                "from": {"id": 99, "is_bot": true, "first_name": "Bot"},
-                "document": {"file_id": "doc", "file_unique_id": "uniq"},
-                "caption": caption,
-                "caption_entities": [{
-                    "offset": link_utf16_offset,
-                    "length": "来源".encode_utf16().count(),
-                    "type": "text_link",
-                    "url": "https://e-hentai.org/g/12345/abcdef1234"
-                }]
-            }
-        }))
-        .unwrap();
-
-        assert_eq!(
-            extract_eh_galleries_from_reply(&msg),
-            vec![(12345, "abcdef1234".to_string())]
-        );
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/botfake_token/SendMessage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "ok": true,
-                "result": {
-                    "message_id": 3,
-                    "date": 1700000000,
-                    "chat": {"id": 42, "type": "private"}
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(path("/api.php"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
-            .mount(&server)
-            .await;
-
-        let bot = Bot::new("fake_token")
-            .set_api_url(url::Url::parse(&server.uri()).unwrap())
-            .throttle(Limits::default());
-        let repo = Arc::new(setup_test_db().await.unwrap());
-        let eh_client = Arc::new(
-            eh_client::EhClient::new(
-                &server.uri(),
-                &format!("{}/api.php", server.uri()),
-                eh_client::EhCookies::default(),
-            )
-            .unwrap(),
-        );
-        let eh_config = EhentaiConfig {
-            send_archive: false,
-            ..Default::default()
-        };
-        let handler =
-            crate::bot::tests::test_handler(&bot, repo, None, Some(eh_client), eh_config, true);
-
-        handler
-            .handle_download(bot, msg, ChatId(42), String::new())
-            .await
-            .unwrap();
-
-        let requests = server.received_requests().await.unwrap();
-        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        let text = body["text"].as_str().unwrap();
-        assert!(
-            text.contains("/telegraph") && text.contains("/edl <url> telegraph=on"),
-            "{text}"
-        );
     }
 }

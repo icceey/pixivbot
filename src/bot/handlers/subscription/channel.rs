@@ -122,7 +122,6 @@ impl BotHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::EhentaiConfig;
     use crate::db::repo::tests_helpers::setup_test_db;
     use crate::db::types::UserRole;
     use serde_json::json;
@@ -208,14 +207,7 @@ mod tests {
         repo.upsert_user(2, Some("alice".into()), UserRole::User)
             .await
             .unwrap();
-        let handler = crate::bot::tests::test_handler(
-            &bot,
-            repo.clone(),
-            Some(1),
-            None,
-            EhentaiConfig::default(),
-            false,
-        );
+        let handler = crate::bot::tests::test_handler(&bot, repo.clone(), Some(1));
 
         let err = handler
             .resolve_subscription_target(

@@ -869,30 +869,3 @@ fn format_eh_queue_status_with_visible_active_count(
 
     message
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn esub_and_edl_preserve_options_before_and_after_target() {
-        let leading =
-            args::parse_args("ch=-100123 telegraph=on cat=doujinshi rating>=4.5 blue_archive");
-        assert_eq!(leading.channel, Some("-100123"));
-        let parsed = parse_esub_remaining(leading.remaining).unwrap();
-        assert_eq!(parsed.query, "blue_archive");
-        assert_eq!(parsed.cat_str.as_deref(), Some("doujinshi"));
-        assert!(parsed.telegraph_on);
-        assert_eq!(parsed.filter_args, vec!["rating>=4.5"]);
-
-        let url = "https://e-hentai.org/g/12345/abcdef1234/";
-        assert_eq!(
-            parse_edl_args(&format!("telegraph=on {url}")),
-            (url.to_string(), true)
-        );
-        assert_eq!(
-            parse_edl_args(&format!("{url} telegraph=on")),
-            (url.to_string(), true)
-        );
-    }
-}

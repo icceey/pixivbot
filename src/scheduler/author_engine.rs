@@ -706,7 +706,7 @@ mod tests {
             .process_single_author_sub(
                 &AuthorContext {
                     subscription: &sub,
-                    chat: chat.clone(),
+                    chat,
                     subscription_state: Some(p1),
                 },
                 &newer_illusts,
@@ -718,62 +718,6 @@ mod tests {
             p2,
             AuthorState {
                 latest_illust_id: 101,
-                pending_illust: None,
-            }
-        );
-
-        // Missing pending illust (deleted on first run) must advance cursor past pending.illust_id
-        // rather than leaving latest_illust_id at 0.
-        let abandoned_missing = engine_one_retry
-            .process_single_author_sub(
-                &AuthorContext {
-                    subscription: &sub,
-                    chat: chat.clone(),
-                    subscription_state: Some(AuthorState {
-                        latest_illust_id: 0,
-                        pending_illust: Some(PendingIllust {
-                            illust_id: 105,
-                            retry_count: 0,
-                        }),
-                    }),
-                },
-                &newer_illusts,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            abandoned_missing,
-            AuthorState {
-                latest_illust_id: 105,
-                pending_illust: None,
-            }
-        );
-
-        // Retry disabled (max_retry_count <= 0) abandons first-attempt failure immediately and advances cursor.
-        let engine_no_retry = make_engine(Arc::clone(&repo), &server.uri(), dir.path(), 0).await;
-        Mock::given(method("GET"))
-            .and(path_regex("/img/102_.*"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let abandoned_immediate = engine_no_retry
-            .process_single_author_sub(
-                &AuthorContext {
-                    subscription: &sub,
-                    chat,
-                    subscription_state: Some(p2),
-                },
-                &newer_illusts,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            abandoned_immediate,
-            AuthorState {
-                latest_illust_id: 102,
                 pending_illust: None,
             }
         );

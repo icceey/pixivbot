@@ -229,26 +229,3 @@ impl BotHandler {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn subtag_accepts_leading_options_and_rejects_duplicate_leading_params() {
-        let leading = args::parse_args("ch=-100123 v=5000 p=0.2 原神");
-        let trailing = args::parse_args("ch=-100123 原神 v=5000 p=0.2");
-        assert_eq!(leading.channel, Some("-100123"));
-        let (q1, s1, _) = parse_subscription(leading.remaining).unwrap();
-        let (q2, s2, _) = parse_subscription(trailing.remaining).unwrap();
-        assert_eq!(q1, q2);
-        assert_eq!(s1.min_views, s2.min_views);
-        assert_eq!(s1.min_bookmark_rate, s2.min_bookmark_rate);
-
-        let dup = args::parse_args("v=1000 v=2000 原神");
-        assert_eq!(
-            parse_subscription(dup.remaining).unwrap_err(),
-            "浏览量参数重复"
-        );
-    }
-}

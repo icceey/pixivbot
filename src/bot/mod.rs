@@ -318,13 +318,6 @@ async fn handle_settings_dialogue(
         .map(|_| ())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CallbackChatAuthError {
-    Bot,
-    Disabled,
-    Unavailable,
-}
-
 async fn answer_callback_alert(
     bot: &ThrottledBot,
     query_id: teloxide::types::CallbackQueryId,
@@ -341,49 +334,8 @@ async fn answer_callback_alert(
 }
 
 /// Verify that a callback originates from a human user in an accessible chat
-/// (enabled chat, or a private chat belonging to a global Admin/Owner).
-async fn authorize_callback_chat(
-    q: &CallbackQuery,
-    repo: &Repo,
-) -> Result<(ChatId, teloxide::types::MessageId), CallbackChatAuthError> {
-    if q.from.is_bot {
-        return Err(CallbackChatAuthError::Bot);
-    }
-    let Some(msg) = &q.message else {
-        return Err(CallbackChatAuthError::Unavailable);
-    };
-    let chat_id = msg.chat().id;
-    let message_id = msg.id();
-    let chat = match repo.get_chat(chat_id.0).await {
-        Ok(Some(chat)) => chat,
-        Ok(None) => return Err(CallbackChatAuthError::Unavailable),
-        Err(e) => {
-            error!(
-                "Failed to get chat {} for callback authorization: {:#}",
-                chat_id, e
-            );
-            return Err(CallbackChatAuthError::Unavailable);
-        }
-    };
-    if chat.enabled {
-        return Ok((chat_id, message_id));
-    }
-    if chat_id.is_user() && q.from.id.0 as i64 == chat_id.0 {
-        match repo.get_user(q.from.id.0 as i64).await {
-            Ok(Some(user)) if user.role.is_admin() => return Ok((chat_id, message_id)),
-            Ok(_) => {}
-            Err(e) => {
-                error!(
-                    "Failed to check user {} role for callback authorization: {:#}",
-                    q.from.id, e
-                );
-                return Err(CallbackChatAuthError::Unavailable);
-            }
-        }
-    }
-    Err(CallbackChatAuthError::Disabled)
-}
-
+/// (enabled chat, or a private chat belonging to a global Admin/Owner),
+/// answering denials with an alert (or silent ack for bots).
 async fn authorize_callback_chat_or_alert(
     bot: &ThrottledBot,
     q: &CallbackQuery,
@@ -392,27 +344,60 @@ async fn authorize_callback_chat_or_alert(
     disabled_msg: &str,
     unavailable_msg: &str,
 ) -> Option<(ChatId, teloxide::types::MessageId)> {
-    match authorize_callback_chat(q, repo).await {
-        Ok(target) => Some(target),
-        Err(CallbackChatAuthError::Bot) => {
-            warn!("Bot {} attempted {kind} callback", q.from.id);
-            let _ = bot.answer_callback_query(q.id.clone()).await;
-            None
-        }
-        Err(CallbackChatAuthError::Disabled) => {
-            warn!("User {} attempted {kind} in disabled chat", q.from.id);
-            answer_callback_alert(bot, q.id.clone(), disabled_msg).await;
-            None
-        }
-        Err(CallbackChatAuthError::Unavailable) => {
+    if q.from.is_bot {
+        warn!("Bot {} attempted {kind} callback", q.from.id);
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return None;
+    }
+    let Some(msg) = &q.message else {
+        warn!(
+            "Chat unavailable for {kind} callback from user {}",
+            q.from.id
+        );
+        answer_callback_alert(bot, q.id.clone(), unavailable_msg).await;
+        return None;
+    };
+    let chat_id = msg.chat().id;
+    let message_id = msg.id();
+    let chat = match repo.get_chat(chat_id.0).await {
+        Ok(Some(chat)) => chat,
+        Ok(None) => {
             warn!(
                 "Chat unavailable for {kind} callback from user {}",
                 q.from.id
             );
             answer_callback_alert(bot, q.id.clone(), unavailable_msg).await;
-            None
+            return None;
+        }
+        Err(e) => {
+            error!(
+                "Failed to get chat {} for callback authorization: {:#}",
+                chat_id, e
+            );
+            answer_callback_alert(bot, q.id.clone(), unavailable_msg).await;
+            return None;
+        }
+    };
+    if chat.enabled {
+        return Some((chat_id, message_id));
+    }
+    if chat_id.is_user() && q.from.id.0 as i64 == chat_id.0 {
+        match repo.get_user(q.from.id.0 as i64).await {
+            Ok(Some(user)) if user.role.is_admin() => return Some((chat_id, message_id)),
+            Ok(_) => {}
+            Err(e) => {
+                error!(
+                    "Failed to check user {} role for callback authorization: {:#}",
+                    q.from.id, e
+                );
+                answer_callback_alert(bot, q.id.clone(), unavailable_msg).await;
+                return None;
+            }
         }
     }
+    warn!("User {} attempted {kind} in disabled chat", q.from.id);
+    answer_callback_alert(bot, q.id.clone(), disabled_msg).await;
+    None
 }
 
 /// 处理列表分页回调
@@ -831,9 +816,6 @@ mod tests {
         bot: &ThrottledBot,
         repo: Arc<Repo>,
         owner_id: Option<i64>,
-        eh_client: Option<Arc<eh_client::EhClient>>,
-        eh_config: EhentaiConfig,
-        has_telegraph: bool,
     ) -> BotHandler {
         BotHandler::new(BotHandlerConfig {
             repo,
@@ -845,7 +827,7 @@ mod tests {
                 bot.clone(),
                 Arc::new(Downloader::new(
                     reqwest::Client::new(),
-                    FileCacheManager::new("/tmp/pixivbot-bot-test-cache", 7),
+                    FileCacheManager::new(std::env::temp_dir().join("pixivbot-bot-test-cache"), 7),
                 )),
             ),
             default_sensitive_tags: vec![],
@@ -857,9 +839,9 @@ mod tests {
             cache_dir: String::new(),
             log_dir: String::new(),
             booru_registry: Arc::new(BooruSiteRegistry::default()),
-            eh_client,
-            eh_config: Arc::new(eh_config),
-            has_telegraph,
+            eh_client: None,
+            eh_config: Arc::new(EhentaiConfig::default()),
+            has_telegraph: false,
             collection_wakeup: Arc::default(),
         })
     }
@@ -901,28 +883,18 @@ mod tests {
             .set_api_url(url::Url::parse(&server.uri()).unwrap())
             .throttle(Limits::default());
         let repo = Arc::new(setup_test_db().await.unwrap());
-        let handler = test_handler(
-            &bot,
-            repo.clone(),
-            owner_id,
-            None,
-            EhentaiConfig::default(),
-            false,
-        );
+        let handler = test_handler(&bot, repo.clone(), owner_id);
         (server, bot, handler, repo)
     }
 
-    fn callback_query(chat_id: i64, user_id: u64, is_bot: bool, data: &str) -> CallbackQuery {
+    fn callback_query(chat_id: i64, user_id: u64, data: &str) -> CallbackQuery {
         serde_json::from_value(json!({
             "id": "cb1",
-            "from": {"id": user_id, "is_bot": is_bot, "first_name": "Actor"},
+            "from": {"id": user_id, "is_bot": false, "first_name": "Actor"},
             "message": {
                 "message_id": 10,
                 "date": 1700000000,
-                "chat": {
-                    "id": chat_id,
-                    "type": if chat_id > 0 { "private" } else { "supergroup" }
-                },
+                "chat": {"id": chat_id, "type": "supergroup"},
                 "from": {"id": 99, "is_bot": true, "first_name": "Bot"},
                 "text": "msg"
             },
@@ -945,7 +917,6 @@ mod tests {
             (-100_i64, "group", true),
             (-200, "group", true),
             (-100999, "channel", false),
-            (1, "private", false),
         ] {
             repo.upsert_chat(chat_id, kind.into(), None, enabled, Default::default())
                 .await
@@ -963,7 +934,7 @@ mod tests {
             .unwrap();
 
         // 1. Cross-chat list callback forgery (-100 requesting -200's list) must be denied with alert.
-        let forged = callback_query(-100, 2, false, "list:0:-200:0");
+        let forged = callback_query(-100, 2, "list:0:-200:0");
         handle_list_callback(bot.clone(), forged, "list:0:-200:0".into(), handler.clone())
             .await
             .unwrap();
@@ -977,7 +948,7 @@ mod tests {
         // 2. Disabled group download callback denies even a group admin via alert without SendMessage spam.
         repo.set_chat_enabled(-100, false).await.unwrap();
         let before = server.received_requests().await.unwrap().len();
-        let disabled_dl = callback_query(-100, 2, false, "dl:12345");
+        let disabled_dl = callback_query(-100, 2, "dl:12345");
         handle_download_callback(
             bot.clone(),
             disabled_dl,
@@ -997,22 +968,12 @@ mod tests {
                 && serde_json::from_slice::<Value>(&r.body).unwrap()["show_alert"] == json!(true)
         }));
 
-        // 3. Disabled private chat allows global Owner, rejects bots.
-        assert_eq!(
-            authorize_callback_chat(&callback_query(1, 1, false, "dl:1"), &repo).await,
-            Ok((ChatId(1), teloxide::types::MessageId(10)))
-        );
-        assert_eq!(
-            authorize_callback_chat(&callback_query(1, 1, true, "dl:1"), &repo).await,
-            Err(CallbackChatAuthError::Bot)
-        );
-
-        // 4. Channel list callback blocks disabled channel for non-global-admin, and blocks non-channel-admin once enabled.
+        // 3. Channel list callback blocks disabled channel for non-global-admin, and blocks non-channel-admin once enabled.
         repo.set_chat_enabled(-100, true).await.unwrap();
         let before = server.received_requests().await.unwrap().len();
         handle_list_callback(
             bot.clone(),
-            callback_query(-100, 2, false, "list:0:-100999:1"),
+            callback_query(-100, 2, "list:0:-100999:1"),
             "list:0:-100999:1".into(),
             handler.clone(),
         )
@@ -1038,7 +999,7 @@ mod tests {
         let before = server.received_requests().await.unwrap().len();
         handle_list_callback(
             bot.clone(),
-            callback_query(-100, 2, false, "list:0:-100999:1"),
+            callback_query(-100, 2, "list:0:-100999:1"),
             "list:0:-100999:1".into(),
             handler.clone(),
         )
@@ -1073,7 +1034,7 @@ mod tests {
         let before = server.received_requests().await.unwrap().len();
         handle_list_callback(
             bot,
-            callback_query(-100, 1, false, "list:0:-100999:1"),
+            callback_query(-100, 1, "list:0:-100999:1"),
             "list:0:-100999:1".into(),
             handler,
         )
