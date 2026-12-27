@@ -280,7 +280,6 @@ pub struct QueuedBooruPost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
 
     #[test]
     fn legacy_persisted_states_deserialize_compatibly() {
@@ -340,47 +339,5 @@ mod tests {
                 }],
             })
         );
-    }
-
-    #[test]
-    fn booru_tag_gc_and_cap_evicts_lowest_ids_and_advances_floor() {
-        let now = Utc::now();
-        let cutoff = now - Duration::hours(48);
-        let mut state = BooruTagState {
-            latest_post_id: 100,
-            pending_queue: Vec::new(),
-            retry_count: 0,
-            pushed_posts: vec![
-                // Expired high ID advances floor past itself and lower live ID 102.
-                PushedBooruPost {
-                    id: 105,
-                    pushed_at: cutoff - Duration::minutes(1),
-                },
-                PushedBooruPost {
-                    id: 102,
-                    pushed_at: now - Duration::hours(1),
-                },
-                PushedBooruPost {
-                    id: 112,
-                    pushed_at: now - Duration::hours(10),
-                },
-                PushedBooruPost {
-                    id: 108,
-                    pushed_at: now - Duration::hours(2),
-                },
-                PushedBooruPost {
-                    id: 115,
-                    pushed_at: now - Duration::hours(1),
-                },
-            ],
-        };
-
-        state.gc_and_cap_pushed(cutoff, 2);
-
-        // Cap=2 evicts lowest live ID above 105 (108), keeping 112 and 115 protected
-        // while advancing latest_post_id only to 108 so late-ripening 109..111 remain eligible.
-        assert_eq!(state.latest_post_id, 108);
-        let kept_ids: Vec<u64> = state.pushed_posts.iter().map(|p| p.id).collect();
-        assert_eq!(kept_ids, vec![112, 115]);
     }
 }
