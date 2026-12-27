@@ -91,7 +91,7 @@ impl BotHandler {
                     channel_id.0,
                     "channel".to_string(),
                     channel_title,
-                    self.is_public_mode,
+                    self.is_public_mode || is_global_admin,
                     crate::db::types::Tags::from(self.default_sensitive_tags.clone()),
                 )
                 .await
@@ -149,7 +149,7 @@ mod tests {
                     "has_main_web_app": false
                 }
             })))
-            .expect(2)
+            .expect(3)
             .mount(&server)
             .await;
         Mock::given(path("/botfake_token/GetChatMember"))
@@ -199,11 +199,83 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
+        let owner_channel_id = -1001234567891_i64;
+        Mock::given(path("/botfake_token/GetChatMember"))
+            .and(body_partial_json(
+                json!({"chat_id": owner_channel_id, "user_id": 99}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": {
+                    "status": "administrator",
+                    "user": {"id": 99, "is_bot": true, "first_name": "Bot"},
+                    "can_be_edited": false,
+                    "is_anonymous": false,
+                    "can_manage_chat": true,
+                    "can_delete_messages": false,
+                    "can_manage_video_chats": false,
+                    "can_restrict_members": false,
+                    "can_promote_members": false,
+                    "can_change_info": false,
+                    "can_invite_users": false,
+                    "can_post_messages": true
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/botfake_token/GetChatMember"))
+            .and(body_partial_json(
+                json!({"chat_id": owner_channel_id, "user_id": 1}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": {
+                    "status": "administrator",
+                    "user": {"id": 1, "is_bot": false, "first_name": "Owner"},
+                    "can_be_edited": false,
+                    "is_anonymous": false,
+                    "can_manage_chat": true,
+                    "can_delete_messages": true,
+                    "can_manage_video_chats": false,
+                    "can_restrict_members": false,
+                    "can_promote_members": false,
+                    "can_change_info": false,
+                    "can_invite_users": false
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/botfake_token/GetChat"))
+            .and(body_partial_json(json!({"chat_id": owner_channel_id})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": {
+                    "id": owner_channel_id,
+                    "type": "channel",
+                    "title": "Owner Channel",
+                    "accent_color_id": 0,
+                    "max_reaction_count": 11,
+                    "accepted_gift_types": {
+                        "unlimited_gifts": false,
+                        "limited_gifts": false,
+                        "unique_gifts": false,
+                        "premium_subscription": false
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         let bot = Bot::new("fake_token")
             .set_api_url(url::Url::parse(&server.uri()).unwrap())
             .throttle(Limits::default());
         let repo = Arc::new(setup_test_db().await.unwrap());
+        repo.upsert_user(1, Some("owner".into()), UserRole::Owner)
+            .await
+            .unwrap();
         repo.upsert_user(2, Some("alice".into()), UserRole::User)
             .await
             .unwrap();
@@ -220,6 +292,21 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("未启用"), "{err}");
         assert!(repo.get_chat(channel_id).await.unwrap().is_none());
+
+        let (resolved, is_channel) = handler
+            .resolve_subscription_target(
+                &bot,
+                ChatId(1),
+                Some(UserId(1)),
+                Some(&owner_channel_id.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved, ChatId(owner_channel_id));
+        assert!(is_channel);
+        let owner_saved = repo.get_chat(owner_channel_id).await.unwrap().unwrap();
+        assert!(owner_saved.enabled);
+        assert_eq!(owner_saved.title.as_deref(), Some("Owner Channel"));
 
         repo.upsert_chat(
             channel_id,
