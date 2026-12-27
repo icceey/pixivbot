@@ -310,11 +310,13 @@ impl BooruEngine {
             );
         }
 
-        // Plain subscriptions advance cursor immediately; score/fav subscriptions also
-        // anchor the floor on first run so pre-subscription posts don't flood tick 2,
-        // while subsequent ticks hold the floor so late-ripening older IDs can match.
-        if !has_score_fav_filter || !has_existing_state {
+        // Plain subscriptions advance cursor immediately; score/fav subscriptions anchor
+        // the floor just below the initial candidate on first run so older history stays
+        // excluded while an unripened candidate from a shared lower-threshold task stays eligible.
+        if !has_score_fav_filter {
             next_state.latest_post_id = next_state.latest_post_id.max(newest_id);
+        } else if !has_existing_state {
+            next_state.latest_post_id = next_state.latest_post_id.max(newest_id.saturating_sub(1));
         }
 
         let filtered = self.apply_booru_filters(subscription, chat, &candidate_posts, engine_type);
