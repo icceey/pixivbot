@@ -33,7 +33,7 @@ impl BotHandler {
         &self,
         bot: ThrottledBot,
         chat_id: ChatId,
-        _user_id: Option<UserId>,
+        user_id: Option<UserId>,
         args_str: String,
     ) -> ResponseResult<()> {
         if self.eh_client.is_none() {
@@ -45,7 +45,7 @@ impl BotHandler {
 
         // Resolve target chat (ch= param)
         let (target_chat, _is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, _user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok((chat_id, is_ch)) => (chat_id, is_ch),
@@ -182,13 +182,13 @@ impl BotHandler {
         &self,
         bot: ThrottledBot,
         chat_id: ChatId,
-        _user_id: Option<UserId>,
+        user_id: Option<UserId>,
         args_str: String,
     ) -> ResponseResult<()> {
         let parsed = args::parse_args(&args_str);
 
         let (target_chat, _is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, _user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok((chat_id, is_ch)) => (chat_id, is_ch),
@@ -342,46 +342,32 @@ impl BotHandler {
             }
         };
 
-        let parsed = args::parse_args(&args_str);
-        let (remaining, trailing_telegraph) = split_edl_remaining_and_telegraph(&parsed.remaining);
+        let (remaining, telegraph) = parse_edl_args(&args_str);
         let remaining = remaining.trim();
 
-        // If no args, check if replying to a message containing a gallery URL
-        let input = if remaining.is_empty() {
-            // Try to extract from replied message
-            if let Some(reply) = msg.reply_to_message() {
-                let reply_text = reply.text().unwrap_or("");
-                extract_gallery_url_from_text(reply_text)
-            } else {
-                None
+        // If no args, extract gallery URL from replied message (text, caption, and entity links).
+        let reply_gallery = if remaining.is_empty() {
+            match super::super::download::extract_eh_galleries_from_reply(&msg)
+                .into_iter()
+                .next()
+            {
+                Some(gallery) => Some(gallery),
+                None => {
+                    let _ = bot
+                        .send_message(
+                            chat_id,
+                            "用法: /edl <画廊URL> [telegraph=on]\n\n\
+                             支持:\n\
+                             • 画廊 URL: https://e-hentai.org/g/12345/token/\n\
+                             • 回复包含画廊链接的消息使用 /edl",
+                        )
+                        .await;
+                    return Ok(());
+                }
             }
         } else {
-            Some(remaining.to_string())
+            None
         };
-
-        let input = match input {
-            Some(s) => s,
-            None => {
-                let _ = bot
-                    .send_message(
-                        chat_id,
-                        "用法: /edl <画廊URL> [telegraph=on]\n\n\
-                         支持:\n\
-                         • 画廊 URL: https://e-hentai.org/g/12345/token/\n\
-                         • 回复包含画廊链接的消息使用 /edl",
-                    )
-                    .await;
-                return Ok(());
-            }
-        };
-
-        // Check telegraph param — check both leading parsed params and trailing in remaining text.
-        // parse_args() only extracts leading key=value, so trailing telegraph=on after a URL
-        // needs to be detected from the remaining text.
-        let telegraph = parsed
-            .get("telegraph")
-            .map(is_telegraph_enabled_value)
-            .unwrap_or(trailing_telegraph);
 
         // Reject telegraph=on when Telegraph is not configured
         if telegraph && !self.has_telegraph {
@@ -405,7 +391,7 @@ impl BotHandler {
         }
 
         // Parse gallery URL
-        let (gid, token) = match parse_gallery_ref(&input) {
+        let (gid, token) = match reply_gallery.or_else(|| parse_gallery_ref(remaining)) {
             Some(g) => g,
             None => {
                 let _ = bot
@@ -530,45 +516,37 @@ impl BotHandler {
             return Ok(());
         }
 
-        let parsed = args::parse_args(&args_str);
-        let remaining = parsed.remaining.trim();
+        let remaining = args_str.trim();
 
-        // If no args, check if replying to a message containing a gallery URL
-        let input = if remaining.is_empty() {
-            if let Some(reply) = msg.reply_to_message() {
-                let reply_text = reply.text().unwrap_or("");
-                extract_gallery_url_from_text(reply_text)
-            } else {
-                None
+        // If no args, extract gallery URL from replied message (text, caption, and entity links).
+        let (gid, token) = if remaining.is_empty() {
+            match super::super::download::extract_eh_galleries_from_reply(&msg)
+                .into_iter()
+                .next()
+            {
+                Some(gallery) => gallery,
+                None => {
+                    let _ = bot
+                        .send_message(
+                            chat_id,
+                            "用法：/telegraph <E-Hentai 画廊链接或集合链接>，或用 /telegraph 回复含链接的消息。\n\n\
+                             要获取集合的阅读链接，每次只发一个集合链接。支持的链接见 /help。\n\
+                             集合每组最多 50 张静态图片。要继续阅读，由发起人在原聊天点击「生成下一组阅读链接」。\n\
+                             仅 Pixiv 日期榜可在链接后加 limit=N 设置总张数上限（1 到 100，默认 100）。",
+                        )
+                        .await;
+                    return Ok(());
+                }
             }
         } else {
-            Some(remaining.to_string())
-        };
-
-        let input = match input {
-            Some(s) => s,
-            None => {
-                let _ = bot
-                    .send_message(
-                        chat_id,
-                        "用法：/telegraph <E-Hentai 画廊链接或集合链接>，或用 /telegraph 回复含链接的消息。\n\n\
-                         要获取集合的阅读链接，每次只发一个集合链接。支持的链接见 /help。\n\
-                         集合每组最多 50 张静态图片。要继续阅读，由发起人在原聊天点击「生成下一组阅读链接」。\n\
-                         仅 Pixiv 日期榜可在链接后加 limit=N 设置总张数上限（1 到 100，默认 100）。",
-                    )
-                    .await;
-                return Ok(());
-            }
-        };
-
-        // Parse gallery URL
-        let (gid, token) = match parse_gallery_ref(&input) {
-            Some(g) => g,
-            None => {
-                let _ = bot
-                    .send_message(chat_id, "❌ 无法解析画廊标识。请提供画廊 URL。")
-                    .await;
-                return Ok(());
+            match parse_gallery_ref(remaining) {
+                Some(g) => g,
+                None => {
+                    let _ = bot
+                        .send_message(chat_id, "❌ 无法解析画廊标识。请提供画廊 URL。")
+                        .await;
+                    return Ok(());
+                }
             }
         };
 
@@ -779,38 +757,22 @@ fn is_telegraph_enabled_value(value: &str) -> bool {
     value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true") || value == "1"
 }
 
-fn split_edl_remaining_and_telegraph(remaining: &str) -> (String, bool) {
+fn parse_edl_args(args: &str) -> (String, bool) {
     let mut telegraph = false;
-    let gallery_parts = remaining
+    let gallery_parts = args
         .split_whitespace()
         .filter(|part| {
-            if let Some(value) = part.strip_prefix("telegraph=") {
-                telegraph = is_telegraph_enabled_value(value);
-                false
-            } else {
-                true
+            if let Some((key, value)) = part.split_once('=') {
+                if key.eq_ignore_ascii_case("telegraph") {
+                    telegraph = is_telegraph_enabled_value(value);
+                    return false;
+                }
             }
+            true
         })
         .collect::<Vec<_>>();
 
     (gallery_parts.join(" "), telegraph)
-}
-
-/// Extract the first e-hentai/exhentai gallery URL from a text message.
-fn extract_gallery_url_from_text(text: &str) -> Option<String> {
-    for word in text.split_whitespace() {
-        if (word.contains("e-hentai.org/g/") || word.contains("exhentai.org/g/"))
-            && parse_gallery_ref(word).is_some()
-        {
-            return Some(
-                word.trim_matches(|c| {
-                    !char::is_alphanumeric(c) && c != '/' && c != ':' && c != '-' && c != '.'
-                })
-                .to_string(),
-            );
-        }
-    }
-    None
 }
 
 fn eh_queue_stage(status: &str, background_status: Option<&str>) -> &'static str {

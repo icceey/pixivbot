@@ -457,8 +457,6 @@ pub struct EhentaiConfig {
     pub background_download_concurrency: usize,
     #[serde(default = "default_eh_background_download_max_attempts")]
     pub background_download_max_attempts: u8,
-    #[serde(default = "default_eh_background_download_stale_sec")]
-    pub background_download_stale_sec: u64,
     #[serde(default = "default_eh_pushed_cap")]
     pub pushed_cap: usize,
     /// Maximum concurrent Telegram delivery futures. Bot throttling remains the
@@ -500,7 +498,6 @@ impl Default for EhentaiConfig {
             background_download_enabled: default_eh_background_download_enabled(),
             background_download_concurrency: default_eh_background_download_concurrency(),
             background_download_max_attempts: default_eh_background_download_max_attempts(),
-            background_download_stale_sec: default_eh_background_download_stale_sec(),
             pushed_cap: default_eh_pushed_cap(),
             publish_concurrency: default_eh_publish_concurrency(),
             publish_timeout_sec: default_eh_publish_timeout_sec(),
@@ -680,10 +677,6 @@ fn default_eh_background_download_concurrency() -> usize {
 
 fn default_eh_background_download_max_attempts() -> u8 {
     6
-}
-
-fn default_eh_background_download_stale_sec() -> u64 {
-    3600
 }
 
 fn default_eh_pushed_cap() -> usize {

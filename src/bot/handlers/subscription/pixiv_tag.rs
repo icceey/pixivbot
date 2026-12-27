@@ -1,25 +1,18 @@
 use crate::bot::{notifier::ThrottledBot, BotHandler};
 use crate::db::repo::pixiv_tag::TagSettings;
 use crate::db::types::{TagFilter, TaskType};
-use crate::utils::args::{self, ParsedArgs};
+use crate::utils::args;
 use teloxide::prelude::*;
 use teloxide::types::UserId;
 use tracing::error;
 
 const USAGE: &str = "用法：/subtag [ch=<频道ID>] <单个精确标签> [v=<浏览量>] [b=<收藏量>] [p=<收藏率>] [l=<图片数>] [+tag -tag]";
 
-fn parse_subscription(
-    parsed: &ParsedArgs,
-) -> Result<(String, TagSettings, TagFilter), &'static str> {
-    let mut params: Vec<_> = parsed
-        .params
-        .iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "ch" | "channel"))
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
+fn parse_subscription(remaining: &str) -> Result<(String, TagSettings, TagFilter), &'static str> {
+    let mut params = Vec::new();
     let mut words = Vec::new();
     let mut filters = Vec::new();
-    for word in parsed.remaining.split_whitespace() {
+    for word in remaining.split_whitespace() {
         if word.starts_with(['+', '-']) {
             filters.push(word);
         } else if let Some(param) = word.split_once('=') {
@@ -33,7 +26,8 @@ fn parse_subscription(
     let mut rate = None;
     let mut limit = None;
     for (key, value) in params {
-        let (param, duplicate_error) = match key {
+        let key = key.to_ascii_lowercase();
+        let (param, duplicate_error) = match key.as_str() {
             "v" => (&mut views, "浏览量参数重复"),
             "b" | "bookmarks" => (&mut bookmarks, "收藏阈值参数重复"),
             "p" => (&mut rate, "收藏率参数重复"),
@@ -121,7 +115,7 @@ impl BotHandler {
         args_str: String,
     ) -> ResponseResult<()> {
         let parsed = args::parse_args(&args_str);
-        let (query, settings, filter) = match parse_subscription(&parsed) {
+        let (query, settings, filter) = match parse_subscription(parsed.remaining) {
             Ok(value) => value,
             Err(reason) => {
                 bot.send_message(
@@ -142,7 +136,7 @@ impl BotHandler {
             }
         };
         let (target, is_channel) = match self
-            .resolve_subscription_target(&bot, chat_id, user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok(target) => target,
@@ -208,7 +202,7 @@ impl BotHandler {
             return Ok(());
         }
         let (target, _) = match self
-            .resolve_subscription_target(&bot, chat_id, user_id, &parsed)
+            .resolve_subscription_target(&bot, chat_id, user_id, parsed.channel)
             .await
         {
             Ok(target) => target,

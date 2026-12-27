@@ -9,6 +9,7 @@ pub mod state;
 
 use crate::db::repo::Repo;
 use crate::db::types::UserRole;
+use crate::utils::channel::{BotChannelExt, ChannelIdentifier};
 use anyhow::Result;
 use handlers::{
     handle_settings_callback, handle_settings_cancel, handle_settings_input,
@@ -106,8 +107,8 @@ fn build_handler_tree(
     // 注意：admin_chat_control_handler 不使用 filter_mention_requirement，因为管理员命令总是需要能够执行
     let admin_chat_control_handler = Message::filter_text()
         .chain(middleware::filter_hybrid_command::<Command, HandlerResult>())
-        .chain(middleware::filter_user_chat())
         .filter(|cmd: Command| matches!(cmd, Command::EnableChat(_) | Command::DisableChat(_)))
+        .chain(middleware::filter_user_chat())
         .endpoint(handle_command);
 
     // Active-dialogue cancellation/reopening must work even when a group
@@ -115,18 +116,10 @@ fn build_handler_tree(
     let settings_control_handler = Message::filter_text()
         .chain(middleware::filter_hybrid_command::<Command, HandlerResult>())
         .filter(|cmd: Command| matches!(cmd, Command::Cancel | Command::Settings))
-        .chain(middleware::filter_user_chat())
         .filter_async(|msg: Message, storage: SettingsStorage| async move {
-            let Some(user) = permissions::message_actor(&msg) else {
-                return false;
-            };
-            let key = (msg.chat.id, user.id);
-            let mut states = storage.write().await;
-            if states.get(&key).is_some_and(|state| state.is_expired()) {
-                states.remove(&key);
-            }
-            states.contains_key(&key)
+            has_active_settings_state(&msg, &storage, false).await
         })
+        .chain(middleware::filter_user_chat())
         .branch(
             dptree::filter(|cmd: Command| matches!(cmd, Command::Cancel)).endpoint(handle_command),
         )
@@ -144,6 +137,9 @@ fn build_handler_tree(
         .endpoint(handle_command);
 
     let message_handler = Message::filter_text()
+        .filter(|msg: Message, text: String| {
+            msg.chat.is_private() || !link_handler::parse_pixiv_links(&text).is_empty()
+        })
         .chain(middleware::filter_user_chat())
         .chain(middleware::filter_message_mention_requirement::<
             HandlerResult,
@@ -158,15 +154,12 @@ fn build_handler_tree(
     })
     .endpoint(handle_chat_migration);
 
-    // Dialogue state handler for settings input - must be checked before commands
-    // This handler intercepts text messages from users in a waiting state
-    // Uses middleware to ensure user/chat exist and chat is accessible
-    // The filter_in_settings_dialogue filter ensures we only enter this branch
-    // when the user has an active settings dialogue state
+    // Dialogue state handler for settings input - intercepts text messages from users
+    // in a waiting state, checking storage before touching SQLite.
     let settings_dialogue_handler = Message::filter_text()
+        .chain(filter_in_settings_dialogue())
         .chain(middleware::filter_user_chat())
         .chain(middleware::filter_chat_accessible())
-        .chain(filter_in_settings_dialogue())
         .endpoint(handle_settings_dialogue);
 
     dptree::entry().branch(build_callback_handlers()).branch(
@@ -272,23 +265,40 @@ async fn handle_message(
     Ok(())
 }
 
+async fn has_active_settings_state(
+    msg: &Message,
+    storage: &SettingsStorage,
+    waiting_for_tags_only: bool,
+) -> bool {
+    let Some(user) = permissions::message_actor(msg) else {
+        return false;
+    };
+    let key = (msg.chat.id, user.id);
+    let matches_phase = |state: &state::SettingsState| {
+        !waiting_for_tags_only || matches!(state.phase, state::SettingsPhase::WaitingForTags { .. })
+    };
+    {
+        let states = storage.read().await;
+        match states.get(&key) {
+            None => return false,
+            Some(state) if !state.is_expired() => return matches_phase(state),
+            Some(_) => {}
+        }
+    }
+    let mut states = storage.write().await;
+    if states.get(&key).is_some_and(|state| state.is_expired()) {
+        states.remove(&key);
+    }
+    states.get(&key).is_some_and(matches_phase)
+}
+
 /// Only the input stage intercepts text; expiry is checked again at submission.
 fn filter_in_settings_dialogue<Output>() -> Handler<'static, Output, DpHandlerDescription>
 where
     Output: Send + Sync + 'static,
 {
     dptree::filter_async(|msg: Message, storage: SettingsStorage| async move {
-        let Some(user) = permissions::message_actor(&msg) else {
-            return false;
-        };
-        let key = (msg.chat.id, user.id);
-        let mut states = storage.write().await;
-        if states.get(&key).is_some_and(|state| state.is_expired()) {
-            states.remove(&key);
-        }
-        states
-            .get(&key)
-            .is_some_and(|state| matches!(state.phase, state::SettingsPhase::WaitingForTags { .. }))
+        has_active_settings_state(&msg, &storage, true).await
     })
 }
 
@@ -308,6 +318,88 @@ async fn handle_settings_dialogue(
         .map(|_| ())
 }
 
+async fn answer_callback_alert(
+    bot: &ThrottledBot,
+    query_id: teloxide::types::CallbackQueryId,
+    text: &str,
+) {
+    if let Err(e) = bot
+        .answer_callback_query(query_id)
+        .text(text)
+        .show_alert(true)
+        .await
+    {
+        warn!("Failed to answer callback query with alert: {:#}", e);
+    }
+}
+
+/// Verify that a callback originates from a human user in an accessible chat
+/// (enabled chat, or a private chat belonging to a global Admin/Owner),
+/// answering denials with an alert (or silent ack for bots).
+async fn authorize_callback_chat_or_alert(
+    bot: &ThrottledBot,
+    q: &CallbackQuery,
+    repo: &Repo,
+    kind: &str,
+    disabled_msg: &str,
+    unavailable_msg: &str,
+) -> Option<(ChatId, teloxide::types::MessageId)> {
+    if q.from.is_bot {
+        warn!("Bot {} attempted {kind} callback", q.from.id);
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return None;
+    }
+    let Some(msg) = &q.message else {
+        warn!(
+            "Chat unavailable for {kind} callback from user {}",
+            q.from.id
+        );
+        answer_callback_alert(bot, q.id.clone(), unavailable_msg).await;
+        return None;
+    };
+    let chat_id = msg.chat().id;
+    let message_id = msg.id();
+    let chat = match repo.get_chat(chat_id.0).await {
+        Ok(Some(chat)) => chat,
+        Ok(None) => {
+            warn!(
+                "Chat unavailable for {kind} callback from user {}",
+                q.from.id
+            );
+            answer_callback_alert(bot, q.id.clone(), unavailable_msg).await;
+            return None;
+        }
+        Err(e) => {
+            error!(
+                "Failed to get chat {} for callback authorization: {:#}",
+                chat_id, e
+            );
+            answer_callback_alert(bot, q.id.clone(), unavailable_msg).await;
+            return None;
+        }
+    };
+    if chat.enabled {
+        return Some((chat_id, message_id));
+    }
+    if chat_id.is_user() && q.from.id.0 as i64 == chat_id.0 {
+        match repo.get_user(q.from.id.0 as i64).await {
+            Ok(Some(user)) if user.role.is_admin() => return Some((chat_id, message_id)),
+            Ok(_) => {}
+            Err(e) => {
+                error!(
+                    "Failed to check user {} role for callback authorization: {:#}",
+                    q.from.id, e
+                );
+                answer_callback_alert(bot, q.id.clone(), unavailable_msg).await;
+                return None;
+            }
+        }
+    }
+    warn!("User {} attempted {kind} in disabled chat", q.from.id);
+    answer_callback_alert(bot, q.id.clone(), disabled_msg).await;
+    None
+}
+
 /// 处理列表分页回调
 async fn handle_list_callback(
     bot: ThrottledBot,
@@ -315,97 +407,157 @@ async fn handle_list_callback(
     callback_data: String,
     handler: BotHandler,
 ) -> HandlerResult {
-    // Answer the callback to remove loading indicator
-    if let Err(e) = bot.answer_callback_query(q.id.clone()).await {
-        warn!("Failed to answer callback query: {:#}", e);
-    }
-
     let action = match parse_list_callback_data(&callback_data) {
         Some(action) => action,
         None => {
             warn!("Invalid list callback data: {}", callback_data);
+            let _ = bot.answer_callback_query(q.id).await;
             return Ok(());
         }
     };
 
-    if matches!(action, ListPaginationAction::Noop) {
+    let ListPaginationAction::Page {
+        page,
+        target_chat_id,
+        is_channel,
+    } = action
+    else {
+        let _ = bot.answer_callback_query(q.id).await;
         return Ok(());
-    }
+    };
 
-    // Get message and chat info from the callback query
-    if let Some(msg) = q.message {
-        let chat_id = msg.chat().id;
-        let message_id = msg.id();
+    let Some((chat_id, message_id)) = authorize_callback_chat_or_alert(
+        &bot,
+        &q,
+        &handler.repo,
+        "list",
+        "❌ 此聊天未启用，无法查看订阅列表",
+        "❌ 无法处理列表翻页请求",
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let target_chat_id = target_chat_id.unwrap_or(chat_id);
 
-        let (page, target_chat_id, is_channel) = match action {
-            ListPaginationAction::Noop => return Ok(()),
-            ListPaginationAction::Page {
-                page,
-                target_chat_id,
-                is_channel,
-            } => (page, target_chat_id.unwrap_or(chat_id), is_channel),
+    if !is_channel {
+        if target_chat_id != chat_id {
+            warn!(
+                "User {} attempted cross-chat list callback from {} to {}",
+                q.from.id, chat_id, target_chat_id
+            );
+            answer_callback_alert(&bot, q.id, "❌ 无权查看其他聊天的订阅列表").await;
+            return Ok(());
+        }
+    } else {
+        let channel_chat = match handler.repo.get_chat(target_chat_id.0).await {
+            Ok(Some(chat)) if chat.r#type == "channel" => chat,
+            Ok(_) => {
+                warn!(
+                    "Channel {} not found or not a channel for list callback from user {}",
+                    target_chat_id, q.from.id
+                );
+                answer_callback_alert(&bot, q.id, "❌ 该频道不可访问").await;
+                return Ok(());
+            }
+            Err(e) => {
+                error!(
+                    "Failed to load channel {} for list callback: {:#}",
+                    target_chat_id, e
+                );
+                answer_callback_alert(&bot, q.id, "❌ 无法处理列表翻页请求").await;
+                return Ok(());
+            }
         };
 
-        // Update the subscription list message
-        handler
-            .send_subscription_list(
-                bot,
-                chat_id,
-                target_chat_id,
-                page,
-                Some(message_id),
-                is_channel,
-            )
-            .await?;
+        if !channel_chat.enabled {
+            let is_global_admin = match handler.repo.get_user(q.from.id.0 as i64).await {
+                Ok(Some(user)) => user.role.is_admin(),
+                Ok(None) => false,
+                Err(e) => {
+                    error!(
+                        "Failed to check global role for user {} in list callback: {:#}",
+                        q.from.id, e
+                    );
+                    answer_callback_alert(&bot, q.id, "❌ 无法处理列表翻页请求").await;
+                    return Ok(());
+                }
+            };
+            if !is_global_admin {
+                warn!(
+                    "User {} attempted list callback for disabled channel {}",
+                    q.from.id, target_chat_id
+                );
+                answer_callback_alert(&bot, q.id, "❌ 该频道未启用，无法查看订阅列表").await;
+                return Ok(());
+            }
+        }
+
+        match bot
+            .is_user_channel_admin(&ChannelIdentifier::Id(target_chat_id), q.from.id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(
+                    "User {} is not an admin of channel {} for list callback",
+                    q.from.id, target_chat_id
+                );
+                answer_callback_alert(&bot, q.id, "❌ 只有频道管理员可以查看该频道订阅").await;
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to verify channel {} admin for user {}: {}",
+                    target_chat_id, q.from.id, e
+                );
+                answer_callback_alert(&bot, q.id, "❌ 无法验证频道管理员权限").await;
+                return Ok(());
+            }
+        }
     }
+
+    if let Err(e) = bot.answer_callback_query(q.id).await {
+        warn!("Failed to answer callback query: {:#}", e);
+    }
+
+    handler
+        .send_subscription_list(
+            bot,
+            chat_id,
+            target_chat_id,
+            page,
+            Some(message_id),
+            is_channel,
+        )
+        .await?;
 
     Ok(())
 }
 
-/// Authorize a download button callback and return its target chat ID when allowed.
+/// Authorize a download button callback, answering denials with an alert and
+/// authorized clicks with a cached ack before returning the target chat ID.
 async fn authorize_download_callback(
     bot: &ThrottledBot,
     q: &CallbackQuery,
     repo: &Repo,
     kind: &str,
 ) -> Option<ChatId> {
-    let Some(msg) = &q.message else {
-        warn!("No message found in {kind} callback query");
-        return None;
-    };
-    let chat_id = msg.chat().id;
-    let user_id = q.from.id.0 as i64;
-    match repo.get_chat(chat_id.0).await {
-        Ok(Some(chat)) => {
-            if !chat.enabled
-                && (q.from.is_bot
-                    || !permissions::can_manage_chat(bot, repo, msg.chat(), q.from.id).await)
-            {
-                warn!(
-                    "User {} attempted {} in disabled chat {}",
-                    user_id, kind, chat_id
-                );
-                let _ = bot
-                    .send_message(chat_id, "❌ 此聊天未启用，无法使用下载功能")
-                    .await;
-                return None;
-            }
-            Some(chat_id)
-        }
-        Ok(None) => {
-            warn!("Chat {} not found in database for {kind} callback", chat_id);
-            let _ = bot.send_message(chat_id, "❌ 无法处理下载请求").await;
-            None
-        }
-        Err(e) => {
-            error!(
-                "Failed to get chat {} for authorization check: {:#}",
-                chat_id, e
-            );
-            let _ = bot.send_message(chat_id, "❌ 无法处理下载请求").await;
-            None
-        }
+    let (chat_id, _) = authorize_callback_chat_or_alert(
+        bot,
+        q,
+        repo,
+        kind,
+        "❌ 此聊天未启用，无法使用下载功能",
+        "❌ 无法处理下载请求",
+    )
+    .await?;
+
+    // Use cache_time so Telegram can reuse this answer on rapid repeated clicks.
+    if let Err(e) = bot.answer_callback_query(q.id.clone()).cache_time(10).await {
+        warn!("Failed to answer callback query: {:#}", e);
     }
+    Some(chat_id)
 }
 
 /// 处理下载按钮回调
@@ -416,13 +568,9 @@ async fn handle_download_callback(
     handler: BotHandler,
     repo: Arc<Repo>,
 ) -> HandlerResult {
-    // Use cache_time so Telegram can reuse this answer on rapid repeated clicks.
-    if let Err(e) = bot.answer_callback_query(q.id.clone()).cache_time(10).await {
-        warn!("Failed to answer callback query: {:#}", e);
-    }
-
     let Some(illust_id_str) = callback_data.strip_prefix(DOWNLOAD_CALLBACK_PREFIX) else {
         warn!("Callback data missing expected prefix: {}", callback_data);
+        let _ = bot.answer_callback_query(q.id).await;
         return Ok(());
     };
 
@@ -430,6 +578,7 @@ async fn handle_download_callback(
         Ok(id) => id,
         Err(_) => {
             warn!("Invalid illust_id in callback data: {}", illust_id_str);
+            let _ = bot.answer_callback_query(q.id).await;
             return Ok(());
         }
     };
@@ -470,17 +619,15 @@ async fn handle_booru_download_callback(
     handler: BotHandler,
     repo: Arc<Repo>,
 ) -> HandlerResult {
-    if let Err(e) = bot.answer_callback_query(q.id.clone()).cache_time(10).await {
-        warn!("Failed to answer callback query: {:#}", e);
-    }
-
     let Some(payload) = callback_data.strip_prefix(BOORU_DOWNLOAD_CALLBACK_PREFIX) else {
         warn!("Callback data missing expected prefix: {}", callback_data);
+        let _ = bot.answer_callback_query(q.id).await;
         return Ok(());
     };
 
     let Some((site_name, post_id_str)) = payload.rsplit_once(':') else {
         warn!("Invalid booru download callback payload: {}", payload);
+        let _ = bot.answer_callback_query(q.id).await;
         return Ok(());
     };
 
@@ -488,6 +635,7 @@ async fn handle_booru_download_callback(
         Ok(id) => id,
         Err(_) => {
             warn!("Invalid post_id in booru callback data: {}", post_id_str);
+            let _ = bot.answer_callback_query(q.id).await;
             return Ok(());
         }
     };

@@ -1127,29 +1127,12 @@ async fn stale_download_completion_cannot_overwrite_a_new_claim_or_append_a_ledg
         let first_started_at = first_claim.started_at.unwrap();
         if queue == Main {
             assert_eq!(
-                repo.reset_stale_eh_shared_work(3600, 3600)
-                    .await
-                    .unwrap()
-                    .downloads,
+                repo.reset_stale_eh_shared_work().await.unwrap().downloads,
                 1
             );
         } else {
-            eh_gallery_jobs::Entity::update_many()
-                .col_expr(
-                    eh_gallery_jobs::Column::BackgroundDownloadStartedAt,
-                    Expr::value(Some(
-                        Local::now().naive_local() - chrono::Duration::seconds(2),
-                    )),
-                )
-                .filter(eh_gallery_jobs::Column::Id.eq(job_id))
-                .exec(repo.db())
-                .await
-                .unwrap();
             assert_eq!(
-                repo.reset_stale_eh_shared_work(1, 1)
-                    .await
-                    .unwrap()
-                    .backgrounds,
+                repo.reset_stale_eh_shared_work().await.unwrap().backgrounds,
                 1
             );
         }
@@ -1191,7 +1174,7 @@ async fn stale_download_completion_cannot_overwrite_a_new_claim_or_append_a_ledg
 #[tokio::test]
 async fn shared_job_crash_recovery_resets_each_claim_once() {
     let repo = tests_helpers::setup_test_db().await.unwrap();
-    let now = Local::now().naive_local() - chrono::Duration::seconds(120);
+    let now = Local::now().naive_local();
     let variant = EhGalleryVariant::archive("1280x");
     let download = repo
         .enqueue_eh_download(
@@ -1332,7 +1315,7 @@ async fn shared_job_crash_recovery_resets_each_claim_once() {
         .unwrap();
 
     assert_eq!(
-        repo.reset_stale_eh_shared_work(60, 60).await.unwrap(),
+        repo.reset_stale_eh_shared_work().await.unwrap(),
         EhStaleResetCounts {
             downloads: 1,
             uploads: 1,
@@ -1372,7 +1355,7 @@ async fn shared_job_crash_recovery_resets_each_claim_once() {
         DELIVERY_STATUS_WAITING
     );
     assert_eq!(
-        repo.reset_stale_eh_shared_work(60, 60).await.unwrap(),
+        repo.reset_stale_eh_shared_work().await.unwrap(),
         EhStaleResetCounts::default()
     );
 }

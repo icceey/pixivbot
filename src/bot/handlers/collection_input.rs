@@ -1,3 +1,4 @@
+use super::download::ReplyContent;
 use crate::booru::BooruSiteRegistry;
 use crate::bot::link_handler::{parse_pixiv_links, PixivLink};
 use crate::bot::{notifier::ThrottledBot, permissions, BotHandler};
@@ -10,7 +11,6 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 use teloxide::prelude::*;
-use teloxide::types::MessageEntityKind;
 use url::Url;
 
 const MAX_RANKING_LIMIT: usize = 100;
@@ -69,33 +69,16 @@ fn parse_collection_command(
     }
 
     let reply = msg.reply_to_message()?;
-    let mut text = reply.text().or_else(|| reply.caption())?.to_owned();
-    let mut urls = HashSet::new();
-    for entity in reply
-        .parse_entities()
-        .into_iter()
-        .flatten()
-        .chain(reply.parse_caption_entities().into_iter().flatten())
-    {
-        let range = entity.range();
-        let url = match entity.kind() {
-            MessageEntityKind::TextLink { url } => Some(url.clone()),
-            MessageEntityKind::Url => {
-                let visible = &text[range.clone()];
-                Url::parse(visible)
-                    .or_else(|_| Url::parse(&format!("https://{visible}")))
-                    .ok()
-            }
-            _ => None,
-        };
-        if let Some(url) = url {
-            urls.insert(url);
-            // A link label is not another URL or bare ID. Keep byte offsets for later entities.
-            text.replace_range(range.clone(), &" ".repeat(range.len()));
-        }
-    }
+    let content = ReplyContent::from_reply(msg)?;
+    let urls = content.entity_urls.into_iter().collect();
     let bot_reply = reply.from.as_ref().is_some_and(|user| user.is_bot);
-    parse_collection_input(&text, urls, bot_reply, false, registry)
+    parse_collection_input(
+        &content.text_without_links,
+        urls,
+        bot_reply,
+        false,
+        registry,
+    )
 }
 
 fn parse_collection_input(

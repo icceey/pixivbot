@@ -7,8 +7,8 @@ use crate::bot::notifier::{DownloadButtonConfig, Notifier};
 use crate::config::{BooruConfig, BooruSiteConfig};
 use crate::db::repo::Repo;
 use crate::db::types::{
-    BooruFilter, BooruRankingMode, BooruRankingState, BooruTagState, BooruTaskKey, HotPost,
-    OrderbyKind, PopularScale, QueuedBooruPost, SubscriptionState, TaskType,
+    BooruFilter, BooruRankingMode, BooruRankingState, BooruTagState, BooruTaskKey, OrderbyKind,
+    PopularScale, QueuedBooruPost, SubscriptionState, TaskType,
 };
 use crate::scheduler::helpers::{
     booru_ranking_subscription_state, booru_tag_subscription_state, get_chat_if_should_notify,
@@ -27,8 +27,6 @@ use tracing::{debug, error, info, warn};
 const DRAIN_POLL_INTERVAL_SEC: u64 = 10;
 
 const MAX_FETCH_PAGES: u32 = 5;
-
-const MAX_GRACE_SEND_ATTEMPTS: u8 = 3;
 
 const MAX_RANKING_SEND_ATTEMPTS: u8 = 3;
 
@@ -138,9 +136,9 @@ impl BooruEngine {
             repo,
             notifier,
             tick_interval_sec,
-            // Clamp to u8 range since retry_count in BooruTagState is u8.
-            // Values > 255 would cause the counter to saturate and retry forever.
-            max_retry_count: max_retry_count.min(255),
+            // Clamp to u8::MAX - 1 since retry_count in BooruTagState is u8 and
+            // abandonment triggers when failed attempts exceed max_retry_count.
+            max_retry_count: max_retry_count.min(i32::from(u8::MAX - 1)),
             registry,
             booru_config,
         }
@@ -234,30 +232,6 @@ impl BooruEngine {
             self.repo.update_task_after_poll(task.id, backoff).await?;
         }
         Ok(())
-    }
-
-    /// Permanent (non-ripening) filter check used by the score/fav grace
-    /// window. Returns true iff the post passes excluded-tag and
-    /// allowed-rating constraints — i.e. the conditions a post can never
-    /// satisfy later by gaining score/favs.
-    fn passes_permanent_filters(
-        &self,
-        subscription: &crate::db::entities::subscriptions::Model,
-        chat: &crate::db::entities::chats::Model,
-        post: &booru_client::BooruPost,
-    ) -> bool {
-        let chat_filter = crate::db::types::TagFilter::from_excluded_tags(&chat.excluded_tags);
-        let combined_tag_filter = subscription.filter_tags.merged(&chat_filter);
-        let tag_refs: Vec<&str> = post.tags.split_whitespace().collect();
-        if !combined_tag_filter.is_empty() && !combined_tag_filter.matches_tag_strings(&tag_refs) {
-            return false;
-        }
-        if let Some(ref bf) = subscription.booru_filter {
-            if !bf.allowed_ratings.is_empty() && !bf.allowed_ratings.contains(&post.rating) {
-                return false;
-            }
-        }
-        true
     }
 
     fn apply_booru_filters<'a>(

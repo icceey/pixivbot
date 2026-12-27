@@ -232,7 +232,6 @@ download_original_threshold = 1
 # background_download_enabled = true
 # background_download_concurrency = 2
 # background_download_max_attempts = 6
-# background_download_stale_sec = 3600
 # # Maximum concurrent Telegram delivery futures (default: 2; clamped to 1..=10).
 # # This controls delivery futures only; the existing Throttle<Bot> remains the
 # # Telegram rate-limit authority.

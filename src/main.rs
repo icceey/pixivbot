@@ -412,13 +412,7 @@ async fn init_telegraph_and_uploader(
 async fn recover_eh_startup_state(config: &Config, repo: &Repo, telegraph: &TelegraphRuntime) {
     let eh_cache_dir = Path::new(&config.scheduler.cache_dir).join("eh_cache");
     let abort_uploader = telegraph.eh_startup_abort_uploader.as_deref();
-    if let Err(e) = repo
-        .reset_stale_eh_shared_work(
-            config.ehentai.background_download_stale_sec,
-            config.ehentai.background_download_stale_sec as i64,
-        )
-        .await
-    {
+    if let Err(e) = repo.reset_stale_eh_shared_work().await {
         warn!("Failed to reset stale shared EH work: {:#}", e);
     }
     if let Err(e) = repo

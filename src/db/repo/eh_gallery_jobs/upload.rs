@@ -189,113 +189,108 @@ impl Repo {
         let job_id = expected
             .job_id
             .context("EH Telegraph sent marker requires a shared job")?;
-        let txn = self
-            .db
-            .begin()
-            .await
-            .context("Failed to begin EH Telegraph sent-marker transaction")?;
-        let result: Result<()> = async {
-            let delivery = eh_download_queue::Entity::find()
-                .filter(eh_download_queue::Column::Id.eq(delivery_id))
-                .filter(claim_generation_filter(expected.started_at))
-                .filter(eh_download_queue::Column::JobId.eq(job_id))
-                .filter(eh_download_queue::Column::Telegraph.eq(true))
-                .filter(eh_download_queue::Column::Status.eq(DELIVERY_STATUS_PUBLISHING))
-                .one(&txn)
+        retry_on_sqlite_lock(|| async {
+            let txn = self
+                .db
+                .begin()
                 .await
-                .context("Failed to read shared EH Telegraph delivery for sent marker")?
-                .context("Shared EH Telegraph delivery disappeared before sent marker")?;
-            let now = Local::now().naive_local();
-            let marked = eh_download_queue::Entity::update_many()
-                .col_expr(
-                    eh_download_queue::Column::TelegraphSentAt,
-                    Expr::value(Some(now)),
-                )
-                .filter(eh_download_queue::Column::Id.eq(delivery_id))
-                .filter(claim_generation_filter(expected.started_at))
-                .filter(eh_download_queue::Column::JobId.eq(job_id))
-                .filter(eh_download_queue::Column::Telegraph.eq(true))
-                .filter(eh_download_queue::Column::Status.eq(DELIVERY_STATUS_PUBLISHING))
-                .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
-                .exec(&txn)
-                .await
-                .context("Failed to mark shared EH Telegraph delivery sent")?;
-            let (sent_at, chat_id, gid) = if marked.rows_affected == 1 {
-                (now, delivery.chat_id, delivery.gid)
-            } else {
-                let already_marked = eh_download_queue::Entity::find()
+                .context("Failed to begin EH Telegraph sent-marker transaction")?;
+            let result: Result<()> = async {
+                let now = Local::now().naive_local();
+                let marked = eh_download_queue::Entity::update_many()
+                    .col_expr(
+                        eh_download_queue::Column::TelegraphSentAt,
+                        Expr::value(Some(now)),
+                    )
                     .filter(eh_download_queue::Column::Id.eq(delivery_id))
                     .filter(claim_generation_filter(expected.started_at))
                     .filter(eh_download_queue::Column::JobId.eq(job_id))
                     .filter(eh_download_queue::Column::Telegraph.eq(true))
                     .filter(eh_download_queue::Column::Status.eq(DELIVERY_STATUS_PUBLISHING))
-                    .filter(eh_download_queue::Column::TelegraphSentAt.is_not_null())
-                    .one(&txn)
-                    .await
-                    .context("Failed to verify shared EH Telegraph sent marker")?;
-                let Some(already_marked) = already_marked else {
-                    anyhow::bail!(
-                        "Cannot mark Telegraph sent for EH delivery {} on job {}: publishing claim changed",
-                        delivery_id,
-                        job_id
-                    );
-                };
-                (
-                    already_marked.telegraph_sent_at.context(
-                        "Shared EH Telegraph sent marker disappeared during verification",
-                    )?,
-                    already_marked.chat_id,
-                    already_marked.gid,
-                )
-            };
-            record_eh_push_in_txn(
-                &txn,
-                chat_id,
-                gid,
-                EhPushSurface::Telegraph,
-                sent_at,
-            )
-            .await?;
-
-            if let Some(delay_secs) = rewrite_delay_secs {
-                eh_gallery_jobs::Entity::update_many()
-                    .set(eh_gallery_jobs::ActiveModel {
-    telegraph_rewrite_status: Set(Some(TELEGRAPH_REWRITE_STATUS_PENDING.to_string())),
-    telegraph_rewrite_after: Set(Some(
-                            now.checked_add_signed(chrono::Duration::seconds(delay_secs))
-                                .context("EH Telegraph rewrite deadline overflow")?,
-                        )),
-    telegraph_rewrite_next_retry_at: Set(None),
-    telegraph_rewrite_retry_count: Set(0_i32),
-    telegraph_rewrite_error: Set(None),
-    ..Default::default()
-})
-                    .filter(eh_gallery_jobs::Column::Id.eq(job_id))
-                    .filter(eh_gallery_jobs::Column::TelegraphRewriteData.is_not_null())
-                    .filter(eh_gallery_jobs::Column::TelegraphRewriteStatus.is_null())
-                    .filter(eh_gallery_jobs::Column::TelegraphRewriteAfter.is_null())
-                    .filter(eh_gallery_jobs::Column::TelegraphRewriteStartedAt.is_null())
-                    .filter(eh_gallery_jobs::Column::TelegraphRewriteNextRetryAt.is_null())
-                    .filter(eh_gallery_jobs::Column::TelegraphRewrittenAt.is_null())
+                    .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
                     .exec(&txn)
                     .await
-                    .context("Failed to schedule shared EH Telegraph rewrite")?;
+                    .context("Failed to mark shared EH Telegraph delivery sent")?;
+                let (sent_at, chat_id, gid) = if marked.rows_affected == 1 {
+                    (now, expected.chat_id, expected.gid)
+                } else {
+                    let already_marked = eh_download_queue::Entity::find()
+                        .filter(eh_download_queue::Column::Id.eq(delivery_id))
+                        .filter(claim_generation_filter(expected.started_at))
+                        .filter(eh_download_queue::Column::JobId.eq(job_id))
+                        .filter(eh_download_queue::Column::Telegraph.eq(true))
+                        .filter(eh_download_queue::Column::Status.eq(DELIVERY_STATUS_PUBLISHING))
+                        .filter(eh_download_queue::Column::TelegraphSentAt.is_not_null())
+                        .one(&txn)
+                        .await
+                        .context("Failed to verify shared EH Telegraph sent marker")?;
+                    let Some(already_marked) = already_marked else {
+                        anyhow::bail!(
+                            "Cannot mark Telegraph sent for EH delivery {} on job {}: publishing claim changed",
+                            delivery_id,
+                            job_id
+                        );
+                    };
+                    (
+                        already_marked.telegraph_sent_at.context(
+                            "Shared EH Telegraph sent marker disappeared during verification",
+                        )?,
+                        already_marked.chat_id,
+                        already_marked.gid,
+                    )
+                };
+                record_eh_push_in_txn(
+                    &txn,
+                    chat_id,
+                    gid,
+                    EhPushSurface::Telegraph,
+                    sent_at,
+                )
+                .await?;
+
+                if let Some(delay_secs) = rewrite_delay_secs {
+                    eh_gallery_jobs::Entity::update_many()
+                        .set(eh_gallery_jobs::ActiveModel {
+                            telegraph_rewrite_status: Set(Some(
+                                TELEGRAPH_REWRITE_STATUS_PENDING.to_string(),
+                            )),
+                            telegraph_rewrite_after: Set(Some(
+                                now.checked_add_signed(chrono::Duration::seconds(delay_secs))
+                                    .context("EH Telegraph rewrite deadline overflow")?,
+                            )),
+                            telegraph_rewrite_next_retry_at: Set(None),
+                            telegraph_rewrite_retry_count: Set(0_i32),
+                            telegraph_rewrite_error: Set(None),
+                            ..Default::default()
+                        })
+                        .filter(eh_gallery_jobs::Column::Id.eq(job_id))
+                        .filter(eh_gallery_jobs::Column::TelegraphRewriteData.is_not_null())
+                        .filter(eh_gallery_jobs::Column::TelegraphRewriteStatus.is_null())
+                        .filter(eh_gallery_jobs::Column::TelegraphRewriteAfter.is_null())
+                        .filter(eh_gallery_jobs::Column::TelegraphRewriteStartedAt.is_null())
+                        .filter(eh_gallery_jobs::Column::TelegraphRewriteNextRetryAt.is_null())
+                        .filter(eh_gallery_jobs::Column::TelegraphRewrittenAt.is_null())
+                        .exec(&txn)
+                        .await
+                        .context("Failed to schedule shared EH Telegraph rewrite")?;
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => txn
-                .commit()
-                .await
-                .context("Failed to commit EH Telegraph sent-marker transaction"),
-            Err(error) => {
-                txn.rollback()
+            .await;
+            match result {
+                Ok(()) => txn
+                    .commit()
                     .await
-                    .context("Failed to roll back EH Telegraph sent-marker transaction")?;
-                Err(error)
+                    .context("Failed to commit EH Telegraph sent-marker transaction"),
+                Err(error) => {
+                    txn.rollback()
+                        .await
+                        .context("Failed to roll back EH Telegraph sent-marker transaction")?;
+                    Err(error)
+                }
             }
-        }
+        })
+        .await
     }
 
     /// Claim one due shared Telegraph rewrite. The claim generation advances
@@ -385,70 +380,76 @@ impl Repo {
         job_id: i32,
         expected_started_at: DateTime,
     ) -> Result<bool> {
-        let txn = self
-            .db
-            .begin()
-            .await
-            .context("Failed to begin shared EH Telegraph rewrite completion transaction")?;
-        let now = Local::now().naive_local();
-        let result: Result<bool> = async {
-            let Some(job) = eh_gallery_jobs::Entity::find_by_id(job_id)
-                .filter(
-                    eh_gallery_jobs::Column::TelegraphRewriteStatus
-                        .eq(TELEGRAPH_REWRITE_STATUS_REWRITING),
-                )
-                .filter(eh_gallery_jobs::Column::TelegraphRewriteStartedAt.eq(expected_started_at))
-                .one(&txn)
-                .await
-                .context("Failed to select shared EH Telegraph rewrite completion")?
-            else {
-                return Ok(false);
-            };
-            let updated = eh_gallery_jobs::Entity::update_many()
-                .set(eh_gallery_jobs::ActiveModel {
-                    telegraph_rewrite_status: Set(None),
-                    telegraph_rewrite_after: Set(None),
-                    telegraph_rewrite_next_retry_at: Set(None),
-                    telegraph_rewrite_retry_count: Set(0_i32),
-                    telegraph_rewrite_error: Set(None),
-                    telegraph_rewritten_at: Set(Some(now)),
-                    ..Default::default()
-                })
-                .filter(eh_gallery_jobs::Column::Id.eq(job_id))
-                .filter(
-                    eh_gallery_jobs::Column::TelegraphRewriteStatus
-                        .eq(TELEGRAPH_REWRITE_STATUS_REWRITING),
-                )
-                .filter(eh_gallery_jobs::Column::TelegraphRewriteStartedAt.eq(expected_started_at))
-                .exec(&txn)
-                .await
-                .context("Failed to complete shared EH Telegraph rewrite")?;
-            if updated.rows_affected != 1 {
-                return Ok(false);
-            }
-            clear_rewritten_eh_gallery_result_in_txn(&txn, &job).await?;
-            Ok(true)
-        }
-        .await;
-        match result {
-            Ok(true) => txn
-                .commit()
-                .await
-                .context("Failed to commit shared EH Telegraph rewrite completion")
-                .map(|()| true),
-            Ok(false) => {
-                txn.rollback()
+        retry_on_sqlite_lock(|| async {
+            let txn =
+                self.db.begin().await.context(
+                    "Failed to begin shared EH Telegraph rewrite completion transaction",
+                )?;
+            let now = Local::now().naive_local();
+            let result: Result<bool> = async {
+                let Some(job) = eh_gallery_jobs::Entity::find_by_id(job_id)
+                    .filter(
+                        eh_gallery_jobs::Column::TelegraphRewriteStatus
+                            .eq(TELEGRAPH_REWRITE_STATUS_REWRITING),
+                    )
+                    .filter(
+                        eh_gallery_jobs::Column::TelegraphRewriteStartedAt.eq(expected_started_at),
+                    )
+                    .one(&txn)
                     .await
-                    .context("Failed to roll back stale shared EH Telegraph rewrite completion")?;
-                Ok(false)
-            }
-            Err(error) => {
-                txn.rollback()
+                    .context("Failed to select shared EH Telegraph rewrite completion")?
+                else {
+                    return Ok(false);
+                };
+                let updated = eh_gallery_jobs::Entity::update_many()
+                    .set(eh_gallery_jobs::ActiveModel {
+                        telegraph_rewrite_status: Set(None),
+                        telegraph_rewrite_after: Set(None),
+                        telegraph_rewrite_next_retry_at: Set(None),
+                        telegraph_rewrite_retry_count: Set(0_i32),
+                        telegraph_rewrite_error: Set(None),
+                        telegraph_rewritten_at: Set(Some(now)),
+                        ..Default::default()
+                    })
+                    .filter(eh_gallery_jobs::Column::Id.eq(job_id))
+                    .filter(
+                        eh_gallery_jobs::Column::TelegraphRewriteStatus
+                            .eq(TELEGRAPH_REWRITE_STATUS_REWRITING),
+                    )
+                    .filter(
+                        eh_gallery_jobs::Column::TelegraphRewriteStartedAt.eq(expected_started_at),
+                    )
+                    .exec(&txn)
                     .await
-                    .context("Failed to roll back shared EH Telegraph rewrite completion")?;
-                Err(error)
+                    .context("Failed to complete shared EH Telegraph rewrite")?;
+                if updated.rows_affected != 1 {
+                    return Ok(false);
+                }
+                clear_rewritten_eh_gallery_result_in_txn(&txn, &job).await?;
+                Ok(true)
             }
-        }
+            .await;
+            match result {
+                Ok(true) => txn
+                    .commit()
+                    .await
+                    .context("Failed to commit shared EH Telegraph rewrite completion")
+                    .map(|()| true),
+                Ok(false) => {
+                    txn.rollback().await.context(
+                        "Failed to roll back stale shared EH Telegraph rewrite completion",
+                    )?;
+                    Ok(false)
+                }
+                Err(error) => {
+                    txn.rollback()
+                        .await
+                        .context("Failed to roll back shared EH Telegraph rewrite completion")?;
+                    Err(error)
+                }
+            }
+        })
+        .await
     }
 
     /// Retry a claimed shared Telegraph rewrite. Returns true only when the
@@ -534,174 +535,197 @@ impl Repo {
         max_retry_count: u8,
         send_archive: bool,
     ) -> Result<EhJobUploadFailureOutcome> {
-        let txn = self
-            .db
-            .begin()
-            .await
-            .context("Failed to begin shared EH gallery upload failure transaction")?;
-        let Some(job) = eh_gallery_jobs::Entity::find_by_id(job_id)
-            .one(&txn)
-            .await
-            .context("Failed to select shared EH gallery job for upload failure")?
-        else {
-            txn.rollback().await?;
-            return Ok(EhJobUploadFailureOutcome::Stale);
-        };
-        if job.telegraph_status != TELEGRAPH_STATUS_UPLOADING
-            || job.started_at != Some(expected_started_at)
-        {
-            txn.rollback().await?;
-            return Ok(EhJobUploadFailureOutcome::Stale);
-        }
-
-        let retry_count = job
-            .retry_count
-            .checked_add(1)
-            .context("Shared EH gallery upload retry count overflow")?;
-        if retry_count <= i32::from(max_retry_count) {
-            let retry_at = Local::now().naive_local()
-                + chrono::Duration::seconds(Self::backoff_delay_secs(retry_count));
-            let updated = eh_gallery_jobs::Entity::update_many()
-                .set(eh_gallery_jobs::ActiveModel {
-                    telegraph_status: Set(TELEGRAPH_STATUS_PENDING.to_string()),
-                    error: Set(Some(error.to_string())),
-                    retry_count: Set(retry_count),
-                    next_retry_at: Set(Some(retry_at)),
-                    ..Default::default()
-                })
-                .filter(eh_gallery_jobs::Column::Id.eq(job_id))
-                .filter(eh_gallery_jobs::Column::TelegraphStatus.eq(TELEGRAPH_STATUS_UPLOADING))
-                .filter(eh_gallery_jobs::Column::StartedAt.eq(expected_started_at))
-                .exec(&txn)
+        retry_on_sqlite_lock(|| async {
+            let txn = self
+                .db
+                .begin()
                 .await
-                .context("Failed to schedule shared EH gallery upload retry")?;
-            if updated.rows_affected != 1 {
-                txn.rollback().await?;
-                return Ok(EhJobUploadFailureOutcome::Stale);
-            }
-            self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
-                &txn,
-                job_id,
-                send_archive,
-            )
-            .await?;
-            self.evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
-                .await?;
-            let job = eh_gallery_jobs::Entity::find_by_id(job_id)
-                .one(&txn)
-                .await
-                .context("Failed to reread shared EH gallery upload retry")?
-                .context("Shared EH gallery job disappeared after upload retry")?;
-            txn.commit()
-                .await
-                .context("Failed to commit shared EH gallery upload retry")?;
-            return Ok(EhJobUploadFailureOutcome::RetryScheduled(job));
-        }
-
-        let failed = eh_gallery_jobs::Entity::update_many()
-            .set(eh_gallery_jobs::ActiveModel {
-                telegraph_status: Set(TELEGRAPH_STATUS_FAILED.to_string()),
-                error: Set(Some(error.to_string())),
-                retry_count: Set(retry_count),
-                next_retry_at: Set(None),
-                ..Default::default()
-            })
-            .filter(eh_gallery_jobs::Column::Id.eq(job_id))
-            .filter(eh_gallery_jobs::Column::TelegraphStatus.eq(TELEGRAPH_STATUS_UPLOADING))
-            .filter(eh_gallery_jobs::Column::StartedAt.eq(expected_started_at))
-            .exec(&txn)
-            .await
-            .context("Failed to mark shared EH gallery upload terminally failed")?;
-        if failed.rows_affected != 1 {
-            txn.rollback().await?;
-            return Ok(EhJobUploadFailureOutcome::Stale);
-        }
-
-        let candidates = eh_download_queue::Entity::find()
-            .filter(eh_download_queue::Column::JobId.eq(job_id))
-            .filter(eh_download_queue::Column::Telegraph.eq(true))
-            .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
-            .filter(
-                eh_download_queue::Column::Status
-                    .is_in([DELIVERY_STATUS_WAITING, DELIVERY_STATUS_PUBLISHING]),
-            )
-            .order_by(eh_download_queue::Column::Id, Order::Asc)
-            .all(&txn)
-            .await
-            .context("Failed to select Telegraph deliveries for terminal upload failure")?;
-        let now = Local::now().naive_local();
-        let mut deliveries = Vec::with_capacity(candidates.len());
-        for delivery in candidates {
-            let mut transition = eh_download_queue::Entity::update_many()
-                .filter(eh_download_queue::Column::Id.eq(delivery.id))
-                .filter(eh_download_queue::Column::JobId.eq(job_id))
-                .filter(eh_download_queue::Column::Telegraph.eq(true))
-                .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
-                .filter(eh_download_queue::Column::Status.eq(&delivery.status));
-            if send_archive {
-                transition = transition.set(eh_download_queue::ActiveModel {
-                    telegraph: Set(false),
-                    telegraph_subscription_ids: Set(None),
-                    status: Set((if delivery.archive_sent_at.is_some() {
-                        DELIVERY_STATUS_DONE
-                    } else {
-                        DELIVERY_STATUS_WAITING
-                    })
-                    .to_string()),
-                    next_retry_at: Set(None),
-                    ..Default::default()
-                });
-                if delivery.archive_sent_at.is_some() {
-                    transition = transition.col_expr(
-                        eh_download_queue::Column::CompletedAt,
-                        Expr::value(Some(now)),
-                    );
-                } else {
-                    transition = transition.set(eh_download_queue::ActiveModel {
-                        completed_at: Set(None),
-                        ..Default::default()
-                    });
+                .context("Failed to begin shared EH gallery upload failure transaction")?;
+            let result: Result<EhJobUploadFailureOutcome> = async {
+                let Some(job) = eh_gallery_jobs::Entity::find_by_id(job_id)
+                    .one(&txn)
+                    .await
+                    .context("Failed to select shared EH gallery job for upload failure")?
+                else {
+                    return Ok(EhJobUploadFailureOutcome::Stale);
+                };
+                if job.telegraph_status != TELEGRAPH_STATUS_UPLOADING
+                    || job.started_at != Some(expected_started_at)
+                {
+                    return Ok(EhJobUploadFailureOutcome::Stale);
                 }
-            } else {
-                transition = transition.set(eh_download_queue::ActiveModel {
-                    status: Set(DELIVERY_STATUS_FAILED.to_string()),
-                    completed_at: Set(Some(now)),
-                    next_retry_at: Set(None),
-                    ..Default::default()
-                });
-            }
-            let transitioned = transition
-                .filter(nullable_eq(
-                    eh_download_queue::Column::ArchiveSentAt,
-                    delivery.archive_sent_at,
-                ))
-                .exec(&txn)
-                .await
-                .context(
-                    "Failed to transition one Telegraph delivery after terminal upload failure",
-                )?;
-            if transitioned.rows_affected == 1 {
-                deliveries.push(EhFailedTelegraphDelivery {
-                    delivery_id: delivery.id,
-                    chat_id: delivery.chat_id,
-                    title: delivery.title,
-                });
-            }
-        }
-        self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(&txn, job_id, send_archive)
-            .await?;
-        self.evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
-            .await?;
 
-        let job = eh_gallery_jobs::Entity::find_by_id(job_id)
-            .one(&txn)
-            .await
-            .context("Failed to reread terminally failed shared EH gallery upload")?
-            .context("Shared EH gallery job disappeared after terminal upload failure")?;
-        txn.commit()
-            .await
-            .context("Failed to commit terminal shared EH gallery upload failure")?;
-        Ok(EhJobUploadFailureOutcome::Terminal { job, deliveries })
+                let retry_count = job
+                    .retry_count
+                    .checked_add(1)
+                    .context("Shared EH gallery upload retry count overflow")?;
+                if retry_count <= i32::from(max_retry_count) {
+                    let retry_at = Local::now().naive_local()
+                        + chrono::Duration::seconds(Self::backoff_delay_secs(retry_count));
+                    let updated = eh_gallery_jobs::Entity::update_many()
+                        .set(eh_gallery_jobs::ActiveModel {
+                            telegraph_status: Set(TELEGRAPH_STATUS_PENDING.to_string()),
+                            error: Set(Some(error.to_string())),
+                            retry_count: Set(retry_count),
+                            next_retry_at: Set(Some(retry_at)),
+                            ..Default::default()
+                        })
+                        .filter(eh_gallery_jobs::Column::Id.eq(job_id))
+                        .filter(
+                            eh_gallery_jobs::Column::TelegraphStatus.eq(TELEGRAPH_STATUS_UPLOADING),
+                        )
+                        .filter(eh_gallery_jobs::Column::StartedAt.eq(expected_started_at))
+                        .exec(&txn)
+                        .await
+                        .context("Failed to schedule shared EH gallery upload retry")?;
+                    if updated.rows_affected != 1 {
+                        return Ok(EhJobUploadFailureOutcome::Stale);
+                    }
+                    self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
+                        &txn,
+                        job_id,
+                        send_archive,
+                    )
+                    .await?;
+                    self.evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
+                        .await?;
+                    let job = eh_gallery_jobs::Entity::find_by_id(job_id)
+                        .one(&txn)
+                        .await
+                        .context("Failed to reread shared EH gallery upload retry")?
+                        .context("Shared EH gallery job disappeared after upload retry")?;
+                    return Ok(EhJobUploadFailureOutcome::RetryScheduled(job));
+                }
+
+                let failed = eh_gallery_jobs::Entity::update_many()
+                    .set(eh_gallery_jobs::ActiveModel {
+                        telegraph_status: Set(TELEGRAPH_STATUS_FAILED.to_string()),
+                        error: Set(Some(error.to_string())),
+                        retry_count: Set(retry_count),
+                        next_retry_at: Set(None),
+                        ..Default::default()
+                    })
+                    .filter(eh_gallery_jobs::Column::Id.eq(job_id))
+                    .filter(eh_gallery_jobs::Column::TelegraphStatus.eq(TELEGRAPH_STATUS_UPLOADING))
+                    .filter(eh_gallery_jobs::Column::StartedAt.eq(expected_started_at))
+                    .exec(&txn)
+                    .await
+                    .context("Failed to mark shared EH gallery upload terminally failed")?;
+                if failed.rows_affected != 1 {
+                    return Ok(EhJobUploadFailureOutcome::Stale);
+                }
+
+                let candidates = eh_download_queue::Entity::find()
+                    .filter(eh_download_queue::Column::JobId.eq(job_id))
+                    .filter(eh_download_queue::Column::Telegraph.eq(true))
+                    .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
+                    .filter(
+                        eh_download_queue::Column::Status
+                            .is_in([DELIVERY_STATUS_WAITING, DELIVERY_STATUS_PUBLISHING]),
+                    )
+                    .order_by(eh_download_queue::Column::Id, Order::Asc)
+                    .all(&txn)
+                    .await
+                    .context(
+                        "Failed to select Telegraph deliveries for terminal upload failure",
+                    )?;
+                let now = Local::now().naive_local();
+                let mut deliveries = Vec::with_capacity(candidates.len());
+                for delivery in candidates {
+                    let mut transition = eh_download_queue::Entity::update_many()
+                        .filter(eh_download_queue::Column::Id.eq(delivery.id))
+                        .filter(eh_download_queue::Column::JobId.eq(job_id))
+                        .filter(eh_download_queue::Column::Telegraph.eq(true))
+                        .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
+                        .filter(eh_download_queue::Column::Status.eq(&delivery.status));
+                    if send_archive {
+                        transition = transition.set(eh_download_queue::ActiveModel {
+                            telegraph: Set(false),
+                            telegraph_subscription_ids: Set(None),
+                            status: Set((if delivery.archive_sent_at.is_some() {
+                                DELIVERY_STATUS_DONE
+                            } else {
+                                DELIVERY_STATUS_WAITING
+                            })
+                            .to_string()),
+                            next_retry_at: Set(None),
+                            ..Default::default()
+                        });
+                        if delivery.archive_sent_at.is_some() {
+                            transition = transition.col_expr(
+                                eh_download_queue::Column::CompletedAt,
+                                Expr::value(Some(now)),
+                            );
+                        } else {
+                            transition = transition.set(eh_download_queue::ActiveModel {
+                                completed_at: Set(None),
+                                ..Default::default()
+                            });
+                        }
+                    } else {
+                        transition = transition.set(eh_download_queue::ActiveModel {
+                            status: Set(DELIVERY_STATUS_FAILED.to_string()),
+                            completed_at: Set(Some(now)),
+                            next_retry_at: Set(None),
+                            ..Default::default()
+                        });
+                    }
+                    let transitioned = transition
+                        .filter(nullable_eq(
+                            eh_download_queue::Column::ArchiveSentAt,
+                            delivery.archive_sent_at,
+                        ))
+                        .exec(&txn)
+                        .await
+                        .context(
+                            "Failed to transition one Telegraph delivery after terminal upload failure",
+                        )?;
+                    if transitioned.rows_affected == 1 {
+                        deliveries.push(EhFailedTelegraphDelivery {
+                            delivery_id: delivery.id,
+                            chat_id: delivery.chat_id,
+                            title: delivery.title,
+                        });
+                    }
+                }
+                self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
+                    &txn,
+                    job_id,
+                    send_archive,
+                )
+                .await?;
+                self.evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
+                    .await?;
+
+                let job = eh_gallery_jobs::Entity::find_by_id(job_id)
+                    .one(&txn)
+                    .await
+                    .context("Failed to reread terminally failed shared EH gallery upload")?
+                    .context("Shared EH gallery job disappeared after terminal upload failure")?;
+                Ok(EhJobUploadFailureOutcome::Terminal { job, deliveries })
+            }
+            .await;
+            match result {
+                Ok(EhJobUploadFailureOutcome::Stale) => {
+                    txn.rollback()
+                        .await
+                        .context("Failed to roll back stale shared EH gallery upload failure")?;
+                    Ok(EhJobUploadFailureOutcome::Stale)
+                }
+                Ok(outcome) => txn
+                    .commit()
+                    .await
+                    .context("Failed to commit shared EH gallery upload failure")
+                    .map(|()| outcome),
+                Err(error) => {
+                    txn.rollback()
+                        .await
+                        .context("Failed to roll back shared EH gallery upload failure")?;
+                    Err(error)
+                }
+            }
+        })
+        .await
     }
 
     /// Release a claimed upload when no active destination can currently

@@ -47,7 +47,8 @@ impl AuthorEngine {
             tick_interval_sec: config.tick_interval_sec,
             min_task_interval_sec: config.min_task_interval_sec,
             max_task_interval_sec: config.max_task_interval_sec,
-            max_retry_count: config.max_retry_count,
+            // Clamp to u8 range since PendingIllust::retry_count is u8.
+            max_retry_count: config.max_retry_count.min(i32::from(u8::MAX)),
             image_size: config.image_size,
         }
     }
@@ -211,36 +212,77 @@ impl AuthorEngine {
         }
     }
 
-    fn pending_retry_state(
-        latest_illust_id: u64,
-        pending: &PendingIllust,
-        retry_count: u8,
+    fn resolve_push_result(
+        &self,
+        chat_id: ChatId,
+        base_latest_id: u64,
+        prior_retry_count: Option<u8>,
+        push_result: PushResult,
     ) -> AuthorState {
-        AuthorState {
-            latest_illust_id,
-            pending_illust: Some(PendingIllust {
-                illust_id: pending.illust_id,
-                sent_pages: pending.sent_pages.clone(),
-                total_pages: pending.total_pages,
-                retry_count,
-            }),
-        }
-    }
-
-    fn partial_push_state(
-        latest_illust_id: u64,
-        illust_id: u64,
-        sent_pages: Vec<usize>,
-        total_pages: usize,
-        retry_count: u8,
-    ) -> AuthorState {
-        AuthorState {
-            latest_illust_id,
-            pending_illust: Some(PendingIllust {
+        match push_result {
+            PushResult::Success { illust_id } => {
+                if prior_retry_count.is_some() {
+                    info!(
+                        "✅ Completed pending illust {} for chat {}",
+                        illust_id, chat_id
+                    );
+                } else {
+                    info!(
+                        "✅ Successfully sent illust {} to chat {}",
+                        illust_id, chat_id
+                    );
+                }
+                Self::clear_pending_state(base_latest_id.max(illust_id))
+            }
+            PushResult::Partial {
                 illust_id,
                 sent_pages,
                 total_pages,
-                retry_count,
+            } => {
+                warn!(
+                    "⚠️  Partially sent illust {} to chat {} ({}/{} pages)",
+                    illust_id,
+                    chat_id,
+                    sent_pages.len(),
+                    total_pages
+                );
+                self.retry_or_abandon(chat_id, base_latest_id, illust_id, prior_retry_count)
+            }
+            PushResult::Failure { illust_id } => {
+                error!("❌ Failed to send illust {} to chat {}", illust_id, chat_id);
+                self.retry_or_abandon(chat_id, base_latest_id, illust_id, prior_retry_count)
+            }
+        }
+    }
+
+    fn retry_or_abandon(
+        &self,
+        chat_id: ChatId,
+        base_latest_id: u64,
+        illust_id: u64,
+        prior_retry_count: Option<u8>,
+    ) -> AuthorState {
+        let next_retry_count = prior_retry_count.map_or(0, |count| count.saturating_add(1));
+        if self.max_retry_count <= 0 || i32::from(next_retry_count) >= self.max_retry_count {
+            warn!(
+                "Abandoning illust {} for chat {} (retries {}/{})",
+                illust_id, chat_id, next_retry_count, self.max_retry_count
+            );
+            return Self::clear_pending_state(base_latest_id.max(illust_id));
+        }
+
+        info!(
+            "Scheduling retry {}/{} for illust {} (chat {})",
+            next_retry_count.saturating_add(1),
+            self.max_retry_count,
+            illust_id,
+            chat_id
+        );
+        AuthorState {
+            latest_illust_id: base_latest_id,
+            pending_illust: Some(PendingIllust {
+                illust_id,
+                retry_count: next_retry_count,
             }),
         }
     }
@@ -258,7 +300,9 @@ impl AuthorEngine {
         if let Some(ref state) = ctx.subscription_state {
             if let Some(ref pending) = state.pending_illust {
                 // Handle pending first (retry incomplete push)
-                return self.handle_existing_pending(ctx, illusts, pending).await;
+                return self
+                    .handle_existing_pending(ctx, illusts, state, pending)
+                    .await;
             }
         }
 
@@ -274,54 +318,37 @@ impl AuthorEngine {
         &self,
         ctx: &AuthorContext<'_>,
         illusts: &[Illust],
+        state: &AuthorState,
         pending: &PendingIllust,
     ) -> Result<Option<AuthorState>> {
         let chat_id = ChatId(ctx.subscription.chat_id);
-        let state = ctx
-            .subscription_state
-            .as_ref()
-            .context("Missing subscription state for pending illust")?;
+        let abandoned_cursor = state.latest_illust_id.max(pending.illust_id);
 
-        // Check retry limit
-        if self.max_retry_count <= 0 {
-            // Retry disabled, abandon immediately
+        if self.max_retry_count <= 0 || i32::from(pending.retry_count) >= self.max_retry_count {
             warn!(
-                "Retry disabled (max_retry_count={}), abandoning pending illust {} for chat {}",
-                self.max_retry_count, pending.illust_id, chat_id
+                "Abandoning pending illust {} for chat {} (retries {}/{})",
+                pending.illust_id, chat_id, pending.retry_count, self.max_retry_count
             );
-            return Ok(Some(Self::clear_pending_state(state.latest_illust_id)));
-        }
-
-        // Compare retry_count (u8) with max_retry_count (i32) safely
-        if (pending.retry_count as i32) >= self.max_retry_count {
-            // Max retries reached, abandon
-            warn!(
-                "Max retry count reached ({}/{}), abandoning pending illust {} for chat {}",
-                pending.retry_count, self.max_retry_count, pending.illust_id, chat_id
-            );
-            return Ok(Some(Self::clear_pending_state(state.latest_illust_id)));
+            return Ok(Some(Self::clear_pending_state(abandoned_cursor)));
         }
 
         // Find the illust in API response
         let Some(illust) = illusts.iter().find(|i| i.id == pending.illust_id) else {
-            // Pending illust not found (deleted or too old), abandon it
             warn!(
                 "Pending illust {} not found in API response, abandoning",
                 pending.illust_id
             );
-            return Ok(Some(Self::clear_pending_state(state.latest_illust_id)));
+            return Ok(Some(Self::clear_pending_state(abandoned_cursor)));
         };
 
         info!(
-            "Resuming pending illust {} ({}/{} pages sent, retry {}/{})",
+            "Resuming pending illust {} for chat {} (retry {}/{})",
             pending.illust_id,
-            pending.sent_pages.len(),
-            pending.total_pages,
-            pending.retry_count,
+            chat_id,
+            pending.retry_count.saturating_add(1),
             self.max_retry_count
         );
 
-        // Send remaining pages
         let push_result = process_illust_push(
             &self.repo,
             &self.notifier,
@@ -333,56 +360,12 @@ impl AuthorEngine {
         )
         .await?;
 
-        // Calculate new state based on result
-        let new_state = match push_result {
-            PushResult::Success { illust_id } => {
-                info!(
-                    "✅ Completed pending illust {} for chat {}",
-                    illust_id, chat_id
-                );
-                Self::clear_pending_state(illust_id)
-            }
-            PushResult::Partial {
-                illust_id,
-                sent_pages,
-                total_pages,
-            } => {
-                warn!(
-                    "⚠️  Partially sent illust {} ({}/{} pages)",
-                    illust_id,
-                    sent_pages.len(),
-                    total_pages
-                );
-                Self::partial_push_state(
-                    state.latest_illust_id,
-                    illust_id,
-                    sent_pages,
-                    total_pages,
-                    pending.retry_count.saturating_add(1),
-                )
-            }
-            PushResult::Failure { illust_id } => {
-                // Use saturating_add to prevent u8 overflow
-                let new_retry_count = pending.retry_count.saturating_add(1);
-                // Check if we should give up after this failure (compare u8 with i32 safely)
-                if self.max_retry_count > 0 && (new_retry_count as i32) >= self.max_retry_count {
-                    error!(
-                        "❌ Failed to send pending illust {} to chat {}, max retries reached ({}/{}), abandoning",
-                        illust_id, chat_id, new_retry_count, self.max_retry_count
-                    );
-                    Self::clear_pending_state(state.latest_illust_id)
-                } else {
-                    error!(
-                        "❌ Failed to send pending illust {} to chat {}, will retry (attempt {}/{})",
-                        illust_id, chat_id, new_retry_count, self.max_retry_count
-                    );
-                    // Increment retry count and keep pending state
-                    Self::pending_retry_state(state.latest_illust_id, pending, new_retry_count)
-                }
-            }
-        };
-
-        Ok(Some(new_state))
+        Ok(Some(self.resolve_push_result(
+            chat_id,
+            state.latest_illust_id,
+            Some(pending.retry_count),
+            push_result,
+        )))
     }
 
     /// Worker: Select and push the oldest new illust
@@ -443,44 +426,11 @@ impl AuthorEngine {
         )
         .await?;
 
-        // Calculate new state based on result
-        let new_state = match push_result {
-            PushResult::Success { illust_id } => {
-                info!(
-                    "✅ Successfully sent illust {} to chat {}",
-                    illust_id, chat_id
-                );
-                Self::clear_pending_state(illust_id)
-            }
-            PushResult::Partial {
-                illust_id,
-                sent_pages,
-                total_pages,
-            } => {
-                warn!(
-                    "⚠️  Partially sent illust {} ({}/{} pages)",
-                    illust_id,
-                    sent_pages.len(),
-                    total_pages
-                );
-                Self::partial_push_state(
-                    last_illust_id.unwrap_or(0),
-                    illust_id,
-                    sent_pages,
-                    total_pages,
-                    0,
-                )
-            }
-            PushResult::Failure { illust_id } => {
-                error!(
-                    "❌ Failed to send illust {} to chat {}, will retry next poll",
-                    illust_id, chat_id
-                );
-                // Don't update state, retry next tick
-                return Ok(None);
-            }
-        };
-
-        Ok(Some(new_state))
+        Ok(Some(self.resolve_push_result(
+            chat_id,
+            last_illust_id.unwrap_or(0),
+            None,
+            push_result,
+        )))
     }
 }

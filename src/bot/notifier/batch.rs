@@ -2,9 +2,8 @@ use super::caption::CaptionStrategy;
 use super::{
     BatchSendResult, ContinuationNumbering, DownloadButtonConfig, Notifier, MAX_PER_GROUP,
 };
-use anyhow::Result;
 use teloxide::prelude::*;
-use teloxide::types::{ChatAction, InlineKeyboardMarkup};
+use teloxide::types::ChatAction;
 use tracing::{error, info, warn};
 
 impl Notifier {
@@ -23,46 +22,7 @@ impl Notifier {
             return BatchSendResult::all_failed(0);
         }
 
-        let keyboard = download_config.build_keyboard();
-
-        if total == 1 {
-            let numbering = continuation_numbering
-                .unwrap_or_else(|| ContinuationNumbering::for_item_count(total));
-            let effective_cap = match &caption_strategy {
-                CaptionStrategy::Shared(c) => {
-                    super::caption::shared_batch_caption(*c, 0, 0, numbering)
-                }
-                CaptionStrategy::Individual(cs) => {
-                    super::caption::individual_batch_caption(&cs[0], 0, 0, numbering)
-                }
-            };
-
-            match self
-                .send_single_image(
-                    chat_id,
-                    &image_urls[0],
-                    effective_cap.as_deref(),
-                    has_spoiler,
-                    keyboard,
-                    numbering.first_batch_number > 1,
-                )
-                .await
-            {
-                Ok(msg_id) => {
-                    return BatchSendResult {
-                        succeeded_indices: vec![0],
-                        failed_indices: Vec::new(),
-                        first_message_id: Some(msg_id),
-                    };
-                }
-                Err(e) => {
-                    error!("Single image send failed for chat {}: {:#}", chat_id, e);
-                    return BatchSendResult::all_failed(1);
-                }
-            }
-        }
-
-        info!("Batch processing {} images for chat {}", total, chat_id);
+        info!("Sending {} image(s) for chat {}", total, chat_id);
 
         if let Err(e) = self
             .bot
@@ -75,7 +35,7 @@ impl Notifier {
         let local_paths = match self.downloader.download_all(image_urls).await {
             Ok(paths) => paths,
             Err(e) => {
-                error!("Batch download failed for chat {}: {:#}", chat_id, e);
+                error!("Image download failed for chat {}: {:#}", chat_id, e);
                 return BatchSendResult::all_failed(total);
             }
         };
@@ -83,6 +43,9 @@ impl Notifier {
         let continuation_numbering =
             continuation_numbering.unwrap_or_else(|| ContinuationNumbering::for_item_count(total));
         let total_batches = continuation_numbering.total_batches;
+        let mut single_photo_keyboard = (total == 1)
+            .then(|| download_config.build_keyboard())
+            .flatten();
 
         let mut succeeded = Vec::new();
         let mut failed = Vec::new();
@@ -108,6 +71,7 @@ impl Notifier {
                     path_chunk,
                     &batch_caption_strategy,
                     has_spoiler,
+                    single_photo_keyboard.take(),
                     batch_idx,
                     continuation_numbering,
                     silent,
@@ -151,31 +115,5 @@ impl Notifier {
             failed_indices: failed,
             first_message_id,
         }
-    }
-
-    /// 发送单张图片并返回消息ID
-    pub(super) async fn send_single_image(
-        &self,
-        chat_id: ChatId,
-        image_url: &str,
-        caption: Option<&str>,
-        has_spoiler: bool,
-        keyboard: Option<InlineKeyboardMarkup>,
-        silent: bool,
-    ) -> Result<i32> {
-        info!(
-            "Downloading and sending image to chat {}: {}",
-            chat_id, image_url
-        );
-        if let Err(e) = self
-            .bot
-            .send_chat_action(chat_id, ChatAction::UploadPhoto)
-            .await
-        {
-            warn!("Failed to set chat action for chat {}: {:#}", chat_id, e);
-        }
-        let local_path = self.downloader.download(image_url).await?;
-        self.send_photo_file_with_id(chat_id, &local_path, caption, has_spoiler, keyboard, silent)
-            .await
     }
 }

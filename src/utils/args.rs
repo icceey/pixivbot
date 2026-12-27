@@ -1,84 +1,43 @@
 //! Command argument parsing utilities.
 //!
-//! Provides utilities for parsing key-value parameters from command arguments.
-//! Key-value parameters use the format `key=value` and must appear at the beginning
-//! of the argument string.
+//! Extracts an optional leading channel parameter (`ch=<id>` or `channel=<id>`)
+//! from command arguments while leaving command-specific options untouched.
 
-use regex::Regex;
-use std::collections::HashMap;
-use std::sync::LazyLock;
-
-/// Regex for matching key-value pairs at the beginning of command arguments.
-/// Format: `key=value` where key is alphanumeric (including underscore) and
-/// value can contain alphanumerics, underscores, hyphens (for negative channel IDs like -1001234567890),
-/// or start with @ (for channel usernames like @channelname). The value can also be empty.
-/// Matches leading whitespace and captures the key-value pair.
-static KV_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*(\w+)=(@?[\w\-]*)(?:\s|$)").unwrap());
-
-/// Result of parsing command arguments with key-value parameters.
-#[derive(Debug, Clone)]
-pub struct ParsedArgs {
-    /// Key-value parameters extracted from the beginning of arguments.
-    pub params: HashMap<String, String>,
-    /// Remaining arguments after key-value parameters are removed.
-    pub remaining: String,
+/// Result of extracting an optional leading channel parameter from command arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedArgs<'a> {
+    /// Leading `ch=` or `channel=` target when non-empty.
+    pub channel: Option<&'a str>,
+    /// Remaining arguments after stripping leading `ch=` / `channel=` tokens.
+    pub remaining: &'a str,
 }
 
-impl ParsedArgs {
-    /// Get a parameter value by key.
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.params.get(key).map(String::as_str)
-    }
+/// Parse command arguments, stripping only leading `ch=<target>` / `channel=<target>` tokens.
+///
+/// Command-specific `key=value` options (such as `rating=s`, `order=score`, `scale=day`,
+/// `cat=doujinshi`, `telegraph=on`, or `v=3000`) remain in `remaining`.
+pub fn parse_args(args: &str) -> ParsedArgs<'_> {
+    let mut channel = None;
+    let mut input = args.trim_start();
 
-    /// Get a parameter value by multiple possible keys (aliases).
-    /// Returns the first matching key's value.
-    pub fn get_any(&self, keys: &[&str]) -> Option<&str> {
-        for key in keys {
-            if let Some(value) = self.params.get(*key) {
-                return Some(value.as_str());
-            }
+    loop {
+        let (token, rest) = match input.find(char::is_whitespace) {
+            Some(idx) => (&input[..idx], input[idx..].trim_start()),
+            None => (input, ""),
+        };
+        let Some((key, value)) = token.split_once('=') else {
+            break;
+        };
+        if key.eq_ignore_ascii_case("ch") || key.eq_ignore_ascii_case("channel") {
+            channel = (!value.is_empty()).then_some(value);
+            input = rest;
+        } else {
+            break;
         }
-        None
-    }
-}
-
-/// Parse command arguments, extracting key-value parameters from the front.
-///
-/// Key-value parameters must:
-/// 1. Appear at the beginning of the argument string
-/// 2. Be in the format `key=value`
-/// 3. Be separated by whitespace
-///
-/// Once a non-key-value argument is encountered, all remaining text is treated
-/// as regular arguments.
-///
-/// # Examples
-/// ```ignore
-/// let parsed = parse_args("channel=123 456789 +tag1 -tag2");
-/// assert_eq!(parsed.params.get("channel"), Some(&"123".to_string()));
-/// assert_eq!(parsed.remaining, "456789 +tag1 -tag2");
-///
-/// let parsed = parse_args("ch=-123456 789");
-/// assert_eq!(parsed.params.get("ch"), Some(&"-123456".to_string()));
-/// ```
-pub fn parse_args(args: &str) -> ParsedArgs {
-    let mut params = HashMap::new();
-    let mut input = args;
-
-    // Use regex to match key-value pairs from the beginning
-    while let Some(caps) = KV_REGEX.captures(input) {
-        let key = caps.get(1).unwrap().as_str().to_lowercase();
-        let value = caps.get(2).unwrap().as_str().to_string();
-        params.insert(key, value);
-
-        // Move past the matched portion
-        let match_end = caps.get(0).unwrap().end();
-        input = &input[match_end..];
     }
 
-    // Trim any remaining leading whitespace from the remaining input
-    let remaining = input.trim_start().to_string();
-
-    ParsedArgs { params, remaining }
+    ParsedArgs {
+        channel,
+        remaining: input.trim(),
+    }
 }

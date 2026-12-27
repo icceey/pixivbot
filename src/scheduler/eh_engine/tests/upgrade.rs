@@ -45,7 +45,7 @@ async fn old_queue_upgrade_downloads_once_and_preserves_gp_and_delivery_progress
     let cache = tempfile::tempdir().unwrap();
     let cache_dir = cache.path().join("eh_cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
-    repo.reset_stale_eh_shared_work(60, 60).await.unwrap();
+    repo.reset_stale_eh_shared_work().await.unwrap();
     repo.reconcile_eh_shared_job_liveness(true).await.unwrap();
     repo.handoff_legacy_eh_archive_artifacts(&cache_dir)
         .await

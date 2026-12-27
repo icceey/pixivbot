@@ -28,23 +28,23 @@ src/bot/notifier/ugoira.rs   # ugoira ZIP -> MP4 后作为 animation 发送
 
 ### 所有发送路径必须经过 caption 函数
 
-`batch.rs` 中的 `process_batch_send()` 有两条路径：
+`batch.rs` 中的 `process_batch_send()` 将图片按 `MAX_PER_GROUP` 分批后统一交给 `media.rs` 的 `send_media_batch()`：
 
-- **单图路径** (`total == 1`): 调用 `send_single_image()`
-- **多图路径** (`total > 1`): 调用 `send_media_batch()`
+- **单图批次** (`paths.len() == 1`，含 `total == 1` 和多图末尾余 1 张): 调用 `send_photo_file_with_id()`（仅 `total == 1` 附加下载按钮）
+- **多图批次** (`paths.len() >= 2`): 调用 `bot.send_media_group()`
 
-**两条路径都必须通过 `caption.rs` 的 `shared_batch_caption()` / `individual_batch_caption()` 生成最终 caption。**
+**两条发送分支都必须通过 `caption.rs` 的 `shared_batch_caption()` / `individual_batch_caption()` 生成最终 caption。**
 
-绝对不能在单图路径中直接使用原始 caption 绕过续传编号逻辑。否则当调度器重试推送"只剩最后 1 张图"时，会发送完整原文 caption 而非 `\(continued N/M\)` 格式，导致与多图重试行为不一致。
+绝对不能在单图分支中直接使用原始 caption 绕过续传编号逻辑。否则当调度器重试推送"只剩最后 1 张图"或发送 `10k + 1` 张图的末批时，会发送完整原文 caption 而非 `\(continued N/M\)` 格式，导致与多图批次行为不一致。
 
 共享文案只应出现在每批第一张图；独立文案用于榜单等每张图不同 caption 的场景。
 
 ### ContinuationNumbering 流转
 
 ```
-scheduler/helpers.rs        →  notifier (公开 API)        →  batch.rs
-构建 ContinuationNumbering      传入 process_batch_send()       单图: shared_batch_caption()
-(first_batch, total_batches)                                    多图: send_media_batch() → caption.rs
+scheduler/helpers.rs        →  notifier (公开 API)        →  batch.rs → media.rs → caption.rs
+构建 ContinuationNumbering      传入 process_batch_send()       send_media_batch() 统一生成 caption
+(first_batch, total_batches)                                    (1 张走 sendPhoto，2..=10 张走 sendMediaGroup)
 ```
 
 - `first_batch_number == 1` 且 `batch_idx == 0` → 使用原始 caption（首次发送首批）

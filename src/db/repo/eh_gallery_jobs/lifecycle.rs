@@ -129,157 +129,139 @@ impl Repo {
         expected_cleanup_started_at: DateTime,
         send_archive: bool,
     ) -> Result<Option<EhCleanupFinalizeOutcome>> {
-        for _ in 0..SQLITE_TRANSACTION_ATTEMPTS {
-            match self
-                .finalize_eh_job_cleanup_once(job_id, expected_cleanup_started_at, send_archive)
+        retry_on_sqlite_lock(|| async {
+            let txn = self
+                .db
+                .begin()
                 .await
-            {
-                Ok(outcome) => return Ok(outcome),
-                Err(error) => {
-                    if !is_retryable_sqlite_lock_error(&error) {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        self.finalize_eh_job_cleanup_once(job_id, expected_cleanup_started_at, send_archive)
-            .await
-    }
-
-    async fn finalize_eh_job_cleanup_once(
-        &self,
-        job_id: i32,
-        expected_cleanup_started_at: DateTime,
-        send_archive: bool,
-    ) -> Result<Option<EhCleanupFinalizeOutcome>> {
-        let txn = self
-            .db
-            .begin()
-            .await
-            .context("Failed to begin shared EH artifact cleanup finalization")?;
-        let result: Result<Option<EhCleanupFinalizeOutcome>> = async {
-            let Some(job) = eh_gallery_jobs::Entity::find_by_id(job_id)
-                .one(&txn)
-                .await
-                .context("Failed to select shared EH job for cleanup finalization")?
-            else {
-                return Ok(None);
-            };
-            if job.cleanup_status != CLEANUP_STATUS_RUNNING
-                || job.cleanup_started_at != Some(expected_cleanup_started_at)
-            {
-                return Ok(None);
-            }
-            let deliveries = eh_download_queue::Entity::find()
-                .filter(eh_download_queue::Column::JobId.eq(job_id))
-                .all(&txn)
-                .await
-                .context("Failed to select shared EH deliveries for cleanup finalization")?;
-            let has_active_delivery = deliveries
-                .iter()
-                .any(|delivery| is_active_delivery_status(&delivery.status));
-            let rewrite_in_progress = matches!(
-                job.telegraph_rewrite_status.as_deref(),
-                Some(TELEGRAPH_REWRITE_STATUS_PENDING | TELEGRAPH_REWRITE_STATUS_REWRITING)
-            );
-            let has_usable_ready_telegraph =
-                job.telegraph_status == TELEGRAPH_STATUS_READY && job.telegraph_url.is_some();
-            let archive_source_required = send_archive
-                && deliveries.iter().any(|delivery| {
-                    is_active_delivery_status(&delivery.status)
-                        && delivery.archive_sent_at.is_none()
-                });
-            let telegraph_source_required = !has_usable_ready_telegraph
-                && deliveries.iter().any(|delivery| {
-                    is_active_delivery_status(&delivery.status)
-                        && delivery.telegraph
-                        && delivery.telegraph_sent_at.is_none()
-                });
-            let source_work_required = archive_source_required || telegraph_source_required;
-
-            let mut changes = eh_gallery_jobs::ActiveModel {
-                cleanup_status: Set(CLEANUP_STATUS_NONE.to_string()),
-                cleanup_error: Set(None),
-                cleanup_next_retry_at: Set(None),
-                zip_path: Set(None),
-                file_size: Set(0),
-                gp_cost: Set(0),
-                ..Default::default()
-            };
-            // A consumerless rewrite retains its current execution state. Other
-            // outcomes finish the old source attempt before retirement or reuse.
-            if has_active_delivery || !rewrite_in_progress {
-                changes.error = Set(None);
-                changes.retry_count = Set(0);
-                changes.next_retry_at = Set(None);
-                changes.completed_at = Set(None);
-                changes.background_download_status = Set(None);
-                changes.background_download_started_at = Set(None);
-                changes.background_download_next_retry_at = Set(None);
-                changes.background_download_attempt_count = Set(0);
-                changes.background_download_error = Set(None);
-            }
-            // Keep a usable page and its rewrite lease when the next source
-            // attempt can reuse them. Final retirement discards both.
-            if (has_active_delivery && source_work_required && !has_usable_ready_telegraph)
-                || (!has_active_delivery && !rewrite_in_progress)
-            {
-                changes.telegraph_status = Set(TELEGRAPH_STATUS_NOT_REQUIRED.to_string());
-                changes.telegraph_url = Set(None);
-                changes.telegraph_rewrite_data = Set(None);
-                changes.telegraph_rewrite_status = Set(None);
-                changes.telegraph_rewrite_after = Set(None);
-                changes.telegraph_rewrite_started_at = Set(None);
-                changes.telegraph_rewrite_next_retry_at = Set(None);
-                changes.telegraph_rewrite_retry_count = Set(0);
-                changes.telegraph_rewrite_error = Set(None);
-                changes.telegraph_rewritten_at = Set(None);
-            }
-            let outcome = if has_active_delivery {
-                if source_work_required {
-                    changes.status = Set(JOB_STATUS_PENDING.to_string());
-                    EhCleanupFinalizeOutcome::ReactivatedPending
-                } else {
-                    changes.status = Set(JOB_STATUS_DOWNLOADED.to_string());
-                    EhCleanupFinalizeOutcome::FinalizedWithoutSourceWork
-                }
-            } else if rewrite_in_progress {
-                EhCleanupFinalizeOutcome::RetainedForRewrite
-            } else {
-                changes.status = Set(JOB_STATUS_RETIRED.to_string());
-                changes.telegraph_required = Set(false);
-                EhCleanupFinalizeOutcome::CleanRetired
-            };
-            let no_active_delivery = no_active_eh_delivery_filter(job_id);
-            let finalized = eh_gallery_jobs::Entity::update_many()
-                .set(changes)
-                .filter(eh_gallery_jobs::Column::Id.eq(job_id))
-                .filter(eh_gallery_jobs::Column::CleanupStatus.eq(CLEANUP_STATUS_RUNNING))
-                .filter(eh_gallery_jobs::Column::CleanupStartedAt.eq(expected_cleanup_started_at))
-                .filter(if has_active_delivery {
-                    no_active_delivery.not()
-                } else {
-                    no_active_delivery
-                })
-                .exec(&txn)
-                .await
-                .context("Failed to finalize shared EH artifact cleanup")?;
-            Ok((finalized.rows_affected == 1).then_some(outcome))
-        }
-        .await;
-        match result {
-            Ok(outcome) => txn
-                .commit()
-                .await
-                .context("Failed to commit shared EH artifact cleanup finalization")
-                .map(|()| outcome),
-            Err(error) => {
-                txn.rollback()
+                .context("Failed to begin shared EH artifact cleanup finalization")?;
+            let result: Result<Option<EhCleanupFinalizeOutcome>> = async {
+                let Some(job) = eh_gallery_jobs::Entity::find_by_id(job_id)
+                    .one(&txn)
                     .await
-                    .context("Failed to roll back shared EH artifact cleanup finalization")?;
-                Err(error)
+                    .context("Failed to select shared EH job for cleanup finalization")?
+                else {
+                    return Ok(None);
+                };
+                if job.cleanup_status != CLEANUP_STATUS_RUNNING
+                    || job.cleanup_started_at != Some(expected_cleanup_started_at)
+                {
+                    return Ok(None);
+                }
+                let deliveries = eh_download_queue::Entity::find()
+                    .filter(eh_download_queue::Column::JobId.eq(job_id))
+                    .all(&txn)
+                    .await
+                    .context("Failed to select shared EH deliveries for cleanup finalization")?;
+                let has_active_delivery = deliveries
+                    .iter()
+                    .any(|delivery| is_active_delivery_status(&delivery.status));
+                let rewrite_in_progress = matches!(
+                    job.telegraph_rewrite_status.as_deref(),
+                    Some(TELEGRAPH_REWRITE_STATUS_PENDING | TELEGRAPH_REWRITE_STATUS_REWRITING)
+                );
+                let has_usable_ready_telegraph =
+                    job.telegraph_status == TELEGRAPH_STATUS_READY && job.telegraph_url.is_some();
+                let archive_source_required = send_archive
+                    && deliveries.iter().any(|delivery| {
+                        is_active_delivery_status(&delivery.status)
+                            && delivery.archive_sent_at.is_none()
+                    });
+                let telegraph_source_required = !has_usable_ready_telegraph
+                    && deliveries.iter().any(|delivery| {
+                        is_active_delivery_status(&delivery.status)
+                            && delivery.telegraph
+                            && delivery.telegraph_sent_at.is_none()
+                    });
+                let source_work_required = archive_source_required || telegraph_source_required;
+
+                let mut changes = eh_gallery_jobs::ActiveModel {
+                    cleanup_status: Set(CLEANUP_STATUS_NONE.to_string()),
+                    cleanup_error: Set(None),
+                    cleanup_next_retry_at: Set(None),
+                    zip_path: Set(None),
+                    file_size: Set(0),
+                    gp_cost: Set(0),
+                    ..Default::default()
+                };
+                // A consumerless rewrite retains its current execution state. Other
+                // outcomes finish the old source attempt before retirement or reuse.
+                if has_active_delivery || !rewrite_in_progress {
+                    changes.error = Set(None);
+                    changes.retry_count = Set(0);
+                    changes.next_retry_at = Set(None);
+                    changes.completed_at = Set(None);
+                    changes.background_download_status = Set(None);
+                    changes.background_download_started_at = Set(None);
+                    changes.background_download_next_retry_at = Set(None);
+                    changes.background_download_attempt_count = Set(0);
+                    changes.background_download_error = Set(None);
+                }
+                // Keep a usable page and its rewrite lease when the next source
+                // attempt can reuse them. Final retirement discards both.
+                if (has_active_delivery && source_work_required && !has_usable_ready_telegraph)
+                    || (!has_active_delivery && !rewrite_in_progress)
+                {
+                    changes.telegraph_status = Set(TELEGRAPH_STATUS_NOT_REQUIRED.to_string());
+                    changes.telegraph_url = Set(None);
+                    changes.telegraph_rewrite_data = Set(None);
+                    changes.telegraph_rewrite_status = Set(None);
+                    changes.telegraph_rewrite_after = Set(None);
+                    changes.telegraph_rewrite_started_at = Set(None);
+                    changes.telegraph_rewrite_next_retry_at = Set(None);
+                    changes.telegraph_rewrite_retry_count = Set(0);
+                    changes.telegraph_rewrite_error = Set(None);
+                    changes.telegraph_rewritten_at = Set(None);
+                }
+                let outcome = if has_active_delivery {
+                    if source_work_required {
+                        changes.status = Set(JOB_STATUS_PENDING.to_string());
+                        EhCleanupFinalizeOutcome::ReactivatedPending
+                    } else {
+                        changes.status = Set(JOB_STATUS_DOWNLOADED.to_string());
+                        EhCleanupFinalizeOutcome::FinalizedWithoutSourceWork
+                    }
+                } else if rewrite_in_progress {
+                    EhCleanupFinalizeOutcome::RetainedForRewrite
+                } else {
+                    changes.status = Set(JOB_STATUS_RETIRED.to_string());
+                    changes.telegraph_required = Set(false);
+                    EhCleanupFinalizeOutcome::CleanRetired
+                };
+                let no_active_delivery = no_active_eh_delivery_filter(job_id);
+                let finalized = eh_gallery_jobs::Entity::update_many()
+                    .set(changes)
+                    .filter(eh_gallery_jobs::Column::Id.eq(job_id))
+                    .filter(eh_gallery_jobs::Column::CleanupStatus.eq(CLEANUP_STATUS_RUNNING))
+                    .filter(
+                        eh_gallery_jobs::Column::CleanupStartedAt.eq(expected_cleanup_started_at),
+                    )
+                    .filter(if has_active_delivery {
+                        no_active_delivery.not()
+                    } else {
+                        no_active_delivery
+                    })
+                    .exec(&txn)
+                    .await
+                    .context("Failed to finalize shared EH artifact cleanup")?;
+                Ok((finalized.rows_affected == 1).then_some(outcome))
             }
-        }
+            .await;
+            match result {
+                Ok(outcome) => txn
+                    .commit()
+                    .await
+                    .context("Failed to commit shared EH artifact cleanup finalization")
+                    .map(|()| outcome),
+                Err(error) => {
+                    txn.rollback()
+                        .await
+                        .context("Failed to roll back shared EH artifact cleanup finalization")?;
+                    Err(error)
+                }
+            }
+        })
+        .await
     }
 
     pub async fn eh_job_has_active_deliveries(&self, job_id: i32) -> Result<bool> {
@@ -293,24 +275,11 @@ impl Repo {
             .any(|delivery| is_active_delivery_status(&delivery.status)))
     }
 
-    /// Recover every shared-work lease at the one startup boundary.  Lease
-    /// generations remain persisted so a subsequent claim always advances past
-    /// a crashed worker; payloads, paths, and sent markers are deliberately
-    /// left intact.
-    pub async fn reset_stale_eh_shared_work(
-        &self,
-        background_stale_sec: u64,
-        rewrite_stale_sec: i64,
-    ) -> Result<EhStaleResetCounts> {
-        let background_stale_sec = i64::try_from(background_stale_sec)
-            .context("Shared EH background stale timeout exceeds supported range")?;
-        let now = Local::now().naive_local();
-        let background_cutoff = now
-            .checked_sub_signed(chrono::Duration::seconds(background_stale_sec))
-            .context("Shared EH background stale cutoff overflow")?;
-        let rewrite_cutoff = now
-            .checked_sub_signed(chrono::Duration::seconds(rewrite_stale_sec))
-            .context("Shared EH rewrite stale cutoff overflow")?;
+    /// Recover every shared-work lease unconditionally at the one startup
+    /// boundary before any workers spawn.  Lease generations remain persisted
+    /// so a subsequent claim always advances past a crashed worker; payloads,
+    /// paths, and sent markers are deliberately left intact.
+    pub async fn reset_stale_eh_shared_work(&self) -> Result<EhStaleResetCounts> {
         let txn = self
             .db
             .begin()
@@ -376,12 +345,6 @@ impl Repo {
                 .filter(
                     eh_gallery_jobs::Column::BackgroundDownloadStatus.eq(BACKGROUND_STATUS_RUNNING),
                 )
-                .filter(
-                    eh_gallery_jobs::Column::BackgroundDownloadStartedAt
-                        .is_null()
-                        .or(eh_gallery_jobs::Column::BackgroundDownloadStartedAt
-                            .lte(background_cutoff)),
-                )
                 .exec(&txn)
                 .await
                 .context("Failed to reset stale shared EH background claim")?;
@@ -396,11 +359,6 @@ impl Repo {
                 )
                 .filter(eh_gallery_jobs::Column::TelegraphRewriteData.is_not_null())
                 .filter(eh_gallery_jobs::Column::TelegraphRewrittenAt.is_null())
-                .filter(
-                    eh_gallery_jobs::Column::TelegraphRewriteStartedAt
-                        .is_null()
-                        .or(eh_gallery_jobs::Column::TelegraphRewriteStartedAt.lte(rewrite_cutoff)),
-                )
                 .exec(&txn)
                 .await
                 .context("Failed to reset stale shared EH Telegraph rewrite claim")?;
@@ -521,27 +479,30 @@ impl Repo {
         job_id: i32,
         send_archive: bool,
     ) -> Result<EhJobCleanupDecision> {
-        let txn = self
-            .db
-            .begin()
-            .await
-            .context("Failed to begin shared EH job liveness transaction")?;
-        let result = self
-            .evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
-            .await;
-        match result {
-            Ok(decision) => txn
-                .commit()
+        retry_on_sqlite_lock(|| async {
+            let txn = self
+                .db
+                .begin()
                 .await
-                .context("Failed to commit shared EH job liveness transaction")
-                .map(|()| decision),
-            Err(error) => {
-                txn.rollback()
+                .context("Failed to begin shared EH job liveness transaction")?;
+            let result = self
+                .evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
+                .await;
+            match result {
+                Ok(decision) => txn
+                    .commit()
                     .await
-                    .context("Failed to roll back shared EH job liveness transaction")?;
-                Err(error)
+                    .context("Failed to commit shared EH job liveness transaction")
+                    .map(|()| decision),
+                Err(error) => {
+                    txn.rollback()
+                        .await
+                        .context("Failed to roll back shared EH job liveness transaction")?;
+                    Err(error)
+                }
             }
-        }
+        })
+        .await
     }
 
     pub(crate) async fn evaluate_eh_job_liveness_in_txn(

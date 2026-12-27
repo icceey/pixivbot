@@ -39,12 +39,12 @@ use crate::db::entities::subscriptions;
 /// waiting cannot refresh a stale snapshot. Rolling back and re-running the
 /// transaction acquires a fresh snapshot, so bounded retries absorb the
 /// contention instead of failing the scheduler tick.
-pub(super) const SQLITE_TRANSACTION_ATTEMPTS: usize = 3;
+const SQLITE_TRANSACTION_ATTEMPTS: usize = 3;
 
 /// Lock-contention errors that a full transaction retry can resolve. The
 /// CAS filters inside each transaction keep retries safe: a row changed by
 /// the contender is either claimed under its new generation or skipped.
-pub(super) fn is_retryable_sqlite_lock_error(error: &anyhow::Error) -> bool {
+fn is_retryable_sqlite_lock_error(error: &anyhow::Error) -> bool {
     let message = error
         .chain()
         .map(|cause| cause.to_string())
@@ -52,6 +52,24 @@ pub(super) fn is_retryable_sqlite_lock_error(error: &anyhow::Error) -> bool {
         .join(" ")
         .to_ascii_lowercase();
     message.contains("database is locked") || message.contains("database is busy")
+}
+
+/// Retry a whole SQLite transaction when lock contention (such as a stale
+/// deferred read snapshot upgrading to a write lock) can be resolved by
+/// rolling back and acquiring a fresh snapshot.
+pub(super) async fn retry_on_sqlite_lock<T, F, Fut>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    for _ in 0..SQLITE_TRANSACTION_ATTEMPTS {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(error) if is_retryable_sqlite_lock_error(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    op().await
 }
 
 /// Per-chat serialization for EH delivery mutations.
@@ -448,11 +466,6 @@ fn is_active_subscription_queue_status(status: &str) -> bool {
             | STATUS_UPLOADED
             | STATUS_PUBLISHING
     )
-}
-
-fn is_cancelable_subscription_queue_status(status: &str) -> bool {
-    is_active_subscription_queue_status(status)
-        || matches!(status, STATUS_DONE | STATUS_FAILED | STATUS_CANCELED)
 }
 
 fn subscription_ids_filter(expected: Option<String>) -> sea_orm::sea_query::SimpleExpr {

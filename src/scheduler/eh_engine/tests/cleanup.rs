@@ -494,13 +494,7 @@ async fn stale_consumerless_upload_keeps_owned_family_through_abort_failure() {
         CLEANUP_STATUS_NONE
     );
 
-    assert_eq!(
-        repo.reset_stale_eh_shared_work(60, 60)
-            .await
-            .unwrap()
-            .uploads,
-        1
-    );
+    assert_eq!(repo.reset_stale_eh_shared_work().await.unwrap().uploads, 1);
     let stale = eh_gallery_jobs::Entity::find_by_id(upload.id)
         .one(repo.db())
         .await
