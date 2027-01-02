@@ -123,14 +123,14 @@ impl BotHandler {
 "#,
         );
 
-        if self.has_telegraph {
+        if self.has_telegraph() {
             let target = if self.eh_client.is_some() {
-                "E\\-Hentai 画廊或集合"
+                "Pixiv 作品、E\\-Hentai 画廊或集合"
             } else {
-                "集合"
+                "Pixiv 作品或集合"
             };
             help_text.push_str(&format!(
-                "\n📰 `/telegraph <链接>`\n\
+                "\n📰 `/telegraph <链接|作品ID> [limit=N]`\n\
                  获取{target}的 Telegraph 阅读链接。也可用 `/telegraph` 回复含链接的消息。\n\
                  \\- 支持的集合链接和日期榜 `limit=N` 用法同 `/download`。\n\
                  \\- 集合每组最多 50 张静态图片。要继续阅读，由发起人在原聊天点击「生成下一组阅读链接」。\n"

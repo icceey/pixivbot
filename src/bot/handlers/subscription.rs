@@ -77,7 +77,8 @@ mod tests {
             booru_registry: Arc::new(BooruSiteRegistry::default()),
             eh_client: None,
             eh_config: Arc::new(EhentaiConfig::default()),
-            has_telegraph: false,
+            telegraph: None,
+            rewrite_config: None,
             collection_wakeup: Arc::default(),
         });
         (server, bot, handler)

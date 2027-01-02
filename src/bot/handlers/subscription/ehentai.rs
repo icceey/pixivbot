@@ -3,10 +3,9 @@ use crate::bot::BotHandler;
 use crate::config::MultiDelivery;
 use crate::db::repo::eh_download_queue::{
     EhQueueSnapshot, EhQueueStatusItem, BACKGROUND_STATUS_PENDING, BACKGROUND_STATUS_RUNNING,
-    SOURCE_DIRECT, STATUS_CANCELED, STATUS_DONE, STATUS_DOWNLOADED, STATUS_DOWNLOADING,
-    STATUS_FAILED, STATUS_PENDING, STATUS_PUBLISHING, STATUS_UPLOADED, STATUS_UPLOADING,
+    STATUS_CANCELED, STATUS_DONE, STATUS_DOWNLOADED, STATUS_DOWNLOADING, STATUS_FAILED,
+    STATUS_PENDING, STATUS_PUBLISHING, STATUS_UPLOADED, STATUS_UPLOADING,
 };
-use crate::db::repo::eh_gallery_jobs::EhGalleryVariant;
 use crate::db::types::{
     DeliveryPreference, EhFilter, EhTaskKey, SubscriptionFilter, TagFilter, TaskType,
 };
@@ -15,7 +14,7 @@ use eh_client::EhCategory;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, ParseMode, UserId};
 use teloxide::utils::markdown;
-use tracing::{error, warn};
+use tracing::error;
 
 const EH_QUEUE_MAX_VISIBLE_ACTIVE_ITEMS: usize = 20;
 const EH_QUEUE_MAX_TITLE_CHARS: usize = 80;
@@ -109,7 +108,7 @@ impl BotHandler {
         // Map telegraph=on|off to DeliveryPreference
         let delivery = match telegraph_override {
             Some(true) => {
-                if !self.has_telegraph {
+                if !self.has_telegraph() {
                     let _ = bot
                         .send_message(
                             chat_id,
@@ -367,307 +366,6 @@ impl BotHandler {
 
         Ok(())
     }
-
-    pub async fn handle_edl(
-        &self,
-        bot: ThrottledBot,
-        msg: teloxide::types::Message,
-        chat_id: ChatId,
-        args_str: String,
-    ) -> ResponseResult<()> {
-        let eh_client = match &self.eh_client {
-            Some(c) => c.clone(),
-            None => {
-                let _ = bot.send_message(chat_id, "E-Hentai 功能未启用").await;
-                return Ok(());
-            }
-        };
-
-        let (remaining, telegraph) = parse_edl_args(&args_str);
-        let remaining = remaining.trim();
-
-        // If no args, extract gallery URL from replied message (text, caption, and entity links).
-        let reply_gallery = if remaining.is_empty() {
-            match super::super::download::extract_eh_galleries_from_reply(&msg)
-                .into_iter()
-                .next()
-            {
-                Some(gallery) => Some(gallery),
-                None => {
-                    let _ = bot
-                        .send_message(
-                            chat_id,
-                            "用法: /edl <画廊URL> [telegraph=on]\n\n\
-                             支持:\n\
-                             • 画廊 URL: https://e-hentai.org/g/12345/token/\n\
-                             • 回复包含画廊链接的消息使用 /edl",
-                        )
-                        .await;
-                    return Ok(());
-                }
-            }
-        } else {
-            None
-        };
-
-        // Reject telegraph=on when Telegraph is not configured
-        if telegraph && !self.has_telegraph {
-            let _ = bot
-                .send_message(
-                    chat_id,
-                    "❌ Telegraph 未配置，无法启用 telegraph=on。请配置 telegraph.access_token 后重试。",
-                )
-                .await;
-            return Ok(());
-        }
-
-        let sends_archive = self.eh_config.default_sends_archive();
-        if !sends_archive && !telegraph {
-            let _ = bot
-                .send_message(
-                    chat_id,
-                    "❌ 本次请求没有可用的投递方式。请启用 ZIP 投递或使用 telegraph=on。",
-                )
-                .await;
-            return Ok(());
-        }
-
-        // Parse gallery URL
-        let (gid, token) = match reply_gallery.or_else(|| parse_gallery_ref(remaining)) {
-            Some(g) => g,
-            None => {
-                let _ = bot
-                    .send_message(chat_id, "❌ 无法解析画廊标识。请提供画廊 URL。")
-                    .await;
-                return Ok(());
-            }
-        };
-
-        // Send "processing" message
-        let status_msg = bot
-            .send_message(chat_id, "⏳ 正在获取画廊信息...")
-            .await
-            .ok();
-
-        // Fetch metadata
-        let metadata = match eh_client.get_metadata(&[(gid, &token)]).await {
-            Ok(m) if !m.is_empty() => m.into_iter().next().unwrap(),
-            Ok(_) => {
-                let _ = bot.send_message(chat_id, "❌ 未找到画廊").await;
-                return Ok(());
-            }
-            Err(e) => {
-                warn!("Failed to fetch eh metadata: {:#}", e);
-                let _ = bot.send_message(chat_id, "❌ 获取画廊信息失败").await;
-                return Ok(());
-            }
-        };
-
-        // Enqueue download
-        let variant = EhGalleryVariant::for_request(
-            eh_client.is_logged_in(),
-            SOURCE_DIRECT,
-            self.eh_config.as_ref(),
-        );
-        let fingerprint = metadata.source_fingerprint();
-        match self
-            .repo
-            .enqueue_eh_download(
-                chat_id.0,
-                gid as i64,
-                &token,
-                &metadata.title,
-                telegraph,
-                SOURCE_DIRECT,
-                &variant,
-                Some(&fingerprint),
-                sends_archive,
-                None,
-            )
-            .await
-        {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                error!("Direct EH enqueue from /edl returned no delivery");
-                let _ = bot.send_message(chat_id, "❌ 加入下载队列失败").await;
-                return Ok(());
-            }
-            Err(e) => {
-                error!("Failed to enqueue eh download: {:#}", e);
-                let _ = bot.send_message(chat_id, "❌ 加入下载队列失败").await;
-                return Ok(());
-            }
-        }
-
-        // Delete status message
-        if let Some(msg) = status_msg {
-            let _ = bot.delete_message(chat_id, msg.id).await;
-        }
-
-        let _ = bot
-            .send_message(
-                chat_id,
-                format!(
-                    "✅ 已加入下载队列: {}\n_gid: {}_",
-                    markdown::escape(&metadata.title),
-                    gid
-                ),
-            )
-            .parse_mode(ParseMode::MarkdownV2)
-            .await;
-
-        Ok(())
-    }
-
-    /// Publish an E-Hentai gallery or supported collection to Telegraph.
-    pub async fn handle_telegraph(
-        &self,
-        bot: ThrottledBot,
-        msg: teloxide::types::Message,
-        chat_id: ChatId,
-        args_str: String,
-    ) -> ResponseResult<()> {
-        if self
-            .try_collection_export(&bot, &msg, chat_id, &args_str, true)
-            .await?
-        {
-            return Ok(());
-        }
-
-        let eh_client = match &self.eh_client {
-            Some(c) => c.clone(),
-            None => {
-                let _ = bot
-                    .send_message(
-                        chat_id,
-                        "E-Hentai 功能未启用。要获取集合的阅读链接，请发送 /telegraph <集合链接>，或用 /telegraph 回复含一个集合链接的消息。\n\
-                         集合每组最多 50 张静态图片。要继续阅读，由发起人在原聊天点击「生成下一组阅读链接」。仅 Pixiv 日期榜可在链接后加 limit=N 设置总张数上限（1 到 100，默认 100）。",
-                    )
-                    .await;
-                return Ok(());
-            }
-        };
-
-        // Reject Telegraph request when no token is configured
-        if !self.has_telegraph {
-            let _ = bot
-                .send_message(
-                    chat_id,
-                    "❌ Telegraph 未配置。请配置 telegraph.access_token 后重试。",
-                )
-                .await;
-            return Ok(());
-        }
-
-        let remaining = args_str.trim();
-
-        // If no args, extract gallery URL from replied message (text, caption, and entity links).
-        let (gid, token) = if remaining.is_empty() {
-            match super::super::download::extract_eh_galleries_from_reply(&msg)
-                .into_iter()
-                .next()
-            {
-                Some(gallery) => gallery,
-                None => {
-                    let _ = bot
-                        .send_message(
-                            chat_id,
-                            "用法：/telegraph <E-Hentai 画廊链接或集合链接>，或用 /telegraph 回复含链接的消息。\n\n\
-                             要获取集合的阅读链接，每次只发一个集合链接。支持的链接见 /help。\n\
-                             集合每组最多 50 张静态图片。要继续阅读，由发起人在原聊天点击「生成下一组阅读链接」。\n\
-                             仅 Pixiv 日期榜可在链接后加 limit=N 设置总张数上限（1 到 100，默认 100）。",
-                        )
-                        .await;
-                    return Ok(());
-                }
-            }
-        } else {
-            match parse_gallery_ref(remaining) {
-                Some(g) => g,
-                None => {
-                    let _ = bot
-                        .send_message(chat_id, "❌ 无法解析画廊标识。请提供画廊 URL。")
-                        .await;
-                    return Ok(());
-                }
-            }
-        };
-
-        // Send "processing" message
-        let status_msg = bot
-            .send_message(chat_id, "⏳ 正在获取画廊信息...")
-            .await
-            .ok();
-
-        // Fetch metadata
-        let metadata = match eh_client.get_metadata(&[(gid, &token)]).await {
-            Ok(m) if !m.is_empty() => m.into_iter().next().unwrap(),
-            Ok(_) => {
-                let _ = bot.send_message(chat_id, "❌ 未找到画廊").await;
-                return Ok(());
-            }
-            Err(e) => {
-                warn!("Failed to fetch eh metadata: {:#}", e);
-                let _ = bot.send_message(chat_id, "❌ 获取画廊信息失败").await;
-                return Ok(());
-            }
-        };
-
-        // Enqueue download with telegraph=true (processor handles upload)
-        let variant = EhGalleryVariant::for_request(
-            eh_client.is_logged_in(),
-            SOURCE_DIRECT,
-            self.eh_config.as_ref(),
-        );
-        let fingerprint = metadata.source_fingerprint();
-        match self
-            .repo
-            .enqueue_eh_download(
-                chat_id.0,
-                gid as i64,
-                &token,
-                &metadata.title,
-                true, // always telegraph
-                SOURCE_DIRECT,
-                &variant,
-                Some(&fingerprint),
-                self.eh_config.default_sends_archive(),
-                None,
-            )
-            .await
-        {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                error!("Direct EH enqueue from /telegraph returned no delivery");
-                let _ = bot.send_message(chat_id, "❌ 加入下载队列失败").await;
-                return Ok(());
-            }
-            Err(e) => {
-                error!("Failed to enqueue eh download: {:#}", e);
-                let _ = bot.send_message(chat_id, "❌ 加入下载队列失败").await;
-                return Ok(());
-            }
-        }
-
-        // Delete status message
-        if let Some(msg) = status_msg {
-            let _ = bot.delete_message(chat_id, msg.id).await;
-        }
-
-        let _ = bot
-            .send_message(
-                chat_id,
-                format!(
-                    "✅ 已加入 Telegraph 下载队列: {}\n_gid: {}_",
-                    markdown::escape(&metadata.title),
-                    gid
-                ),
-            )
-            .parse_mode(ParseMode::MarkdownV2)
-            .await;
-
-        Ok(())
-    }
 }
 
 /// Parse filter args into EhFilter.
@@ -789,49 +487,6 @@ fn parse_esub_remaining(remaining: &str) -> Result<ParsedEhSubscriptionArgs, Str
         cat_str,
         telegraph,
     })
-}
-
-/// Parse a gallery URL into (gid, token).
-fn parse_gallery_ref(s: &str) -> Option<(u64, String)> {
-    let s = s.trim();
-
-    // Try URL format: https://e-hentai.org/g/{gid}/{token}/
-    if s.contains("/g/") {
-        let after_g = s.split("/g/").nth(1)?;
-        let parts: Vec<&str> = after_g.split('/').take(2).collect();
-        if parts.len() == 2 {
-            let gid: u64 = parts[0].parse().ok()?;
-            let token = parts[1].to_string();
-            if token.len() >= 8
-                && token
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                return Some((gid, token));
-            }
-        }
-        return None;
-    }
-
-    None
-}
-
-fn parse_edl_args(args: &str) -> (String, bool) {
-    let mut telegraph = false;
-    let gallery_parts = args
-        .split_whitespace()
-        .filter(|part| {
-            if let Some((key, value)) = part.split_once('=') {
-                if key.eq_ignore_ascii_case("telegraph") {
-                    telegraph = parse_telegraph_flag(value) == Some(true);
-                    return false;
-                }
-            }
-            true
-        })
-        .collect::<Vec<_>>();
-
-    (gallery_parts.join(" "), telegraph)
 }
 
 fn eh_queue_stage(status: &str, background_status: Option<&str>) -> &'static str {

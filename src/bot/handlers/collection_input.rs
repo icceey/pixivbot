@@ -1,7 +1,9 @@
 use super::download::ReplyContent;
+use super::export::DownloadOutputs;
 use crate::booru::BooruSiteRegistry;
 use crate::bot::link_handler::{parse_pixiv_links, PixivLink};
 use crate::bot::{notifier::ThrottledBot, permissions, BotHandler};
+use crate::config::MultiDelivery;
 use crate::pixiv::PixivGallery;
 use crate::scheduler::CollectionSource;
 use booru_client::BooruEngineType;
@@ -30,35 +32,38 @@ impl BotHandler {
         msg: &Message,
         chat_id: ChatId,
         args: &str,
-        telegraph: bool,
+        requested_outputs: Option<&DownloadOutputs>,
+        default_outputs: &[MultiDelivery],
     ) -> ResponseResult<bool> {
         let Some(parsed) = parse_collection_command(msg, args, &self.booru_registry) else {
             return Ok(false);
         };
-        if matches!(parsed, Ok(CollectionSource::Pixiv(_))) && self.pixiv_client.is_none() {
+        let source = match parsed {
+            Ok(source) => source,
+            Err(message) => {
+                bot.send_message(chat_id, format!("❌ {message}")).await?;
+                return Ok(true);
+            }
+        };
+        if matches!(source, CollectionSource::Pixiv(_)) && self.pixiv_client.is_none() {
             bot.send_message(chat_id, "Pixiv 功能未启用").await?;
             return Ok(true);
         }
-        if telegraph && !self.has_telegraph {
-            bot.send_message(
-                chat_id,
-                "❌ 暂时无法生成阅读链接。可用 /download 下载 ZIP 文件。",
-            )
-            .await?;
-            return Ok(true);
-        }
+        let outputs = match requested_outputs {
+            Some(requested) => match requested.to_collection_outputs() {
+                Ok(outputs) => outputs,
+                Err(message) => {
+                    bot.send_message(chat_id, format!("❌ {message}")).await?;
+                    return Ok(true);
+                }
+            },
+            None => default_outputs.to_vec(),
+        };
         let Some(actor) = permissions::message_actor(msg) else {
             return Ok(true);
         };
-        match parsed {
-            Ok(source) => {
-                self.enqueue_collection_export(bot, chat_id, actor.id, source, telegraph)
-                    .await?;
-            }
-            Err(message) => {
-                bot.send_message(chat_id, format!("❌ {message}")).await?;
-            }
-        }
+        self.enqueue_collection_export(bot, chat_id, actor.id, source, &outputs)
+            .await?;
         Ok(true)
     }
 }

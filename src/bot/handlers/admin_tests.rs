@@ -91,7 +91,8 @@ async fn fixture() -> (MockServer, ThrottledBot, BotHandler) {
         booru_registry: Arc::new(Default::default()),
         eh_client: None,
         eh_config: Arc::new(Default::default()),
-        has_telegraph: false,
+        telegraph: None,
+        rewrite_config: None,
         collection_wakeup: Arc::default(),
     });
     (server, bot, handler)
