@@ -2,6 +2,7 @@ mod delivery;
 
 use crate::booru::{pool_image_batch, BooruSiteRegistry};
 use crate::bot::{notifier::ThrottledBot, COLLECTION_MORE_PREFIX};
+use crate::config::MultiDelivery;
 use crate::db::repo::{
     collection_jobs::{CollectionRetryStage, Model},
     Repo,
@@ -10,7 +11,7 @@ use crate::pixiv::{client::PixivClient, downloader::Downloader, PixivGallery};
 use crate::scheduler::helpers::{get_chat_if_should_notify, sleep_or_shutdown, wait_for_shutdown};
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
-use media_publish::TelegraphPublisher;
+use media_publish::{IpfS3PreviewRewriteConfig, TelegraphPublisher};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +47,7 @@ pub struct CollectionEngineConfig {
     pub downloader: Arc<Downloader>,
     pub booru_registry: Arc<BooruSiteRegistry>,
     pub telegraph: Option<TelegraphPublisher>,
+    pub rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     pub max_retry_count: u8,
     pub wakeup: Arc<tokio::sync::Notify>,
 }
@@ -57,6 +59,7 @@ pub struct CollectionEngine {
     downloader: Arc<Downloader>,
     booru_registry: Arc<BooruSiteRegistry>,
     telegraph: Option<TelegraphPublisher>,
+    rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     max_retry_count: u8,
     wakeup: Arc<tokio::sync::Notify>,
 }
@@ -70,6 +73,7 @@ impl CollectionEngine {
             downloader: config.downloader,
             booru_registry: config.booru_registry,
             telegraph: config.telegraph,
+            rewrite_config: config.rewrite_config,
             max_retry_count: config.max_retry_count,
             wakeup: config.wakeup,
         }
@@ -92,11 +96,7 @@ impl CollectionEngine {
                 .await?
                 .is_some()
             {
-                let output = if job.telegraph {
-                    "阅读链接"
-                } else {
-                    "ZIP 文件"
-                };
+                let output = collection_output_label(&job.effective_outputs());
                 self.bot
                     .send_message(ChatId(job.chat_id), format!("❌ {output}：{text}"))
                     .await?;
@@ -258,9 +258,10 @@ impl CollectionEngine {
         if ranking_remaining == Some(images.len()) {
             next = None;
         }
+        let outputs = job.effective_outputs();
         let keyboard = next.as_ref().map(|_| {
             InlineKeyboardMarkup::new([[InlineKeyboardButton::callback(
-                if job.telegraph {
+                if outputs == [MultiDelivery::Telegraph] {
                     "生成下一组阅读链接"
                 } else {
                     "下载下一组"
@@ -310,16 +311,16 @@ impl CollectionEngine {
                 format!("（第 {first}–{end} 张）")
             };
             // Leave room for the range in Telegraph's 256-character title or a 255-byte ZIP filename.
-            let title_end = if job.telegraph {
+            let title_end = if outputs.contains(&MultiDelivery::Zip) {
+                title.floor_char_boundary(255 - range.len() - ".zip".len())
+            } else {
                 title
                     .char_indices()
                     .nth(256 - range.chars().count())
                     .map_or(title.len(), |(i, _)| i)
-            } else {
-                title.floor_char_boundary(255 - range.len() - ".zip".len())
             };
             let batch_title = format!("{}{range}", &title[..title_end]);
-            self.deliver_collection_files(job, &batch_title, &files, keyboard)
+            self.deliver_collection_files(job, &outputs, &batch_title, &files, keyboard)
                 .await?;
         }
         self.repo.finish_collection_batch(job.id, end, next).await
@@ -333,5 +334,15 @@ impl CollectionEngine {
             "Collection chat is no longer accessible"
         );
         self.repo.mark_collection_publishing(job.id).await
+    }
+}
+
+fn collection_output_label(outputs: &[MultiDelivery]) -> &'static str {
+    match outputs {
+        [MultiDelivery::Telegraph] => "阅读链接",
+        [MultiDelivery::Zip] => "ZIP 文件",
+        [MultiDelivery::File] => "原图文件",
+        [MultiDelivery::Album] => "相册",
+        _ => "合集导出",
     }
 }

@@ -10,4 +10,5 @@ pub mod eh_gp_spend_attempts;
 pub mod messages;
 pub mod subscriptions;
 pub mod tasks;
+pub mod telegraph_rewrites;
 pub mod users;

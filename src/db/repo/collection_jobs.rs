@@ -1,8 +1,12 @@
 use super::Repo;
+use crate::config::delivery::dedup_preserving_order;
+use crate::config::MultiDelivery;
 use anyhow::{ensure, Result};
 use sea_orm::{ConnectionTrait, DbBackend, FromQueryResult, Statement, TransactionTrait};
 
-pub use crate::db::entities::collection_jobs::Model;
+// `ActiveCollectionJob` is re-exported for Milestone 3 `/queue` command.
+#[allow(unused_imports)]
+pub use crate::db::entities::collection_jobs::{ActiveCollectionJob, Model};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeResult {
@@ -37,6 +41,60 @@ impl Repo {
         Ok(result.last_insert_id() as i64)
     }
 
+    // Consumed by Milestone 2 Wave 2 `/download out=...` and Milestone 3 `/telegraph`.
+    #[allow(dead_code)]
+    pub async fn enqueue_collection_job_with_outputs(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        source: String,
+        outputs: &[MultiDelivery],
+    ) -> Result<i64> {
+        let deduped = dedup_preserving_order(outputs.to_vec());
+        ensure!(
+            !deduped.is_empty(),
+            "Collection job outputs must contain at least one delivery method"
+        );
+        let telegraph = deduped.contains(&MultiDelivery::Telegraph);
+        let outputs_json = serde_json::to_string(&deduped)?;
+        let result = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO collection_jobs (chat_id, user_id, source, telegraph, outputs, queue_order)
+                 VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(queue_order), 0) + 1 FROM collection_jobs))",
+                [
+                    chat_id.into(),
+                    user_id.into(),
+                    source.into(),
+                    telegraph.into(),
+                    outputs_json.into(),
+                ],
+            ))
+            .await?;
+        Ok(result.last_insert_id() as i64)
+    }
+
+    // Consumed by Milestone 3 `/queue` command.
+    #[allow(dead_code)]
+    pub async fn list_active_collection_jobs_by_chat(
+        &self,
+        chat_id: i64,
+    ) -> Result<Vec<ActiveCollectionJob>> {
+        Ok(ActiveCollectionJob::find_by_statement(
+            Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT id, chat_id, user_id, source, telegraph, outputs, status, delivered, retry_count, next_retry_at
+                 FROM collection_jobs
+                 WHERE chat_id = ?
+                 ORDER BY queue_order ASC",
+                [chat_id.into()],
+            ),
+        )
+        .all(&self.db)
+        .await?)
+    }
+
     pub async fn claim_collection_job(&self) -> Result<Option<Model>> {
         Ok(Model::find_by_statement(Statement::from_string(
             DbBackend::Sqlite,
@@ -46,7 +104,7 @@ impl Repo {
                 WHERE status = 'queued' AND (next_retry_at IS NULL OR next_retry_at <= unixepoch())
                 ORDER BY queue_order LIMIT 1
              )
-             RETURNING id, chat_id, user_id, source, telegraph, generation, delivered, cursor, retry_count",
+             RETURNING id, chat_id, user_id, source, telegraph, outputs, generation, delivered, cursor, retry_count",
         ))
         .one(&self.db)
         .await?)
@@ -169,7 +227,7 @@ impl Repo {
         let interrupted = Model::find_by_statement(Statement::from_string(
             DbBackend::Sqlite,
             "DELETE FROM collection_jobs WHERE status = 'publishing'
-             RETURNING id, chat_id, user_id, source, telegraph, generation, delivered, cursor, retry_count",
+             RETURNING id, chat_id, user_id, source, telegraph, outputs, generation, delivered, cursor, retry_count",
         ))
         .all(&txn)
         .await?;

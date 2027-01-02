@@ -39,7 +39,7 @@ struct TelegraphRuntime {
     client: Option<Arc<TelegraphClient>>,
     eh_image_uploader: Option<Arc<dyn ImageUploader>>,
     eh_startup_abort_uploader: Option<Arc<dyn ImageUploader>>,
-    eh_rewrite_config: Option<IpfS3PreviewRewriteConfig>,
+    rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     publisher: Option<TelegraphPublisher>,
 }
 
@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
         downloader,
         booru_registry: Arc::clone(&booru_registry),
         telegraph: telegraph.publisher.clone(),
+        rewrite_config: telegraph.rewrite_config.clone(),
         max_retry_count: config.scheduler.export_max_retry_count,
         wakeup: Arc::clone(&collection_wakeup),
     });
@@ -178,6 +179,24 @@ async fn main() -> Result<()> {
             }),
         ));
         info!("✅ Collection export engine initialized");
+
+        if let (Some(tc), Some(_)) = (telegraph.client.as_ref(), telegraph.rewrite_config.as_ref())
+        {
+            let worker = scheduler::TelegraphRewriteWorker::new(
+                Arc::clone(&repo),
+                Arc::clone(tc),
+                config.scheduler.tick_interval_sec,
+                config.scheduler.export_max_retry_count,
+            );
+            let rx = shutdown_rx.clone();
+            tasks.push((
+                "telegraph_rewrite_worker",
+                tokio::spawn(async move { worker.run(rx).await }),
+            ));
+            info!("✅ Telegraph rewrite worker initialized");
+        } else {
+            info!("Telegraph rewrite worker disabled (no preview gateway rewrite config)");
+        }
 
         info!("🤖 Starting Telegram Bot...");
         let bot_handler = bot::BotHandler::new(bot::BotHandlerConfig {
@@ -401,7 +420,7 @@ async fn init_telegraph_and_uploader(
         );
     }
 
-    let eh_rewrite_config = config.image_upload.ipfs3_preview_rewrite_config();
+    let rewrite_config = config.image_upload.ipfs3_preview_rewrite_config();
     let is_multipart_provider = matches!(
         config.image_upload.provider,
         ImageUploadProvider::S3 | ImageUploadProvider::IpfS3
@@ -434,7 +453,7 @@ async fn init_telegraph_and_uploader(
         client,
         eh_image_uploader,
         eh_startup_abort_uploader,
-        eh_rewrite_config,
+        rewrite_config,
         publisher,
     })
 }
@@ -606,7 +625,7 @@ fn spawn_eh_workers(
 ) {
     let eh_cache_dir = PathBuf::from(&config.scheduler.cache_dir);
     let eh_config = Arc::new(config.ehentai.clone());
-    let rewrite_enabled = telegraph.client.is_some() && telegraph.eh_rewrite_config.is_some();
+    let rewrite_enabled = telegraph.client.is_some() && telegraph.rewrite_config.is_some();
 
     let eh_engine = scheduler::EhEngine::new(
         Arc::clone(repo),
@@ -666,7 +685,7 @@ fn spawn_eh_workers(
             Arc::clone(tc),
             Arc::clone(uploader),
             telegraph.eh_startup_abort_uploader.clone(),
-            telegraph.eh_rewrite_config.clone(),
+            telegraph.rewrite_config.clone(),
             Arc::clone(&eh_config),
         );
         info!("✅ E-Hentai upload worker initialized");
@@ -684,7 +703,7 @@ fn spawn_eh_workers(
         notifier.clone(),
         Arc::clone(eh_client),
         if rewrite_enabled {
-            telegraph.eh_rewrite_config.as_ref().map(|r| r.delay_sec)
+            telegraph.rewrite_config.as_ref().map(|r| r.delay_sec)
         } else {
             None
         },

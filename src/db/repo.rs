@@ -18,6 +18,7 @@ pub mod pixiv_tag;
 mod stats;
 mod subscriptions;
 mod tasks;
+pub mod telegraph_rewrites;
 mod users;
 
 pub struct Repo {
