@@ -667,3 +667,109 @@ async fn test_collect_enqueue_failure_persists_failed_and_remaining_backlog() {
         .unwrap();
     assert!(task.next_poll_at > chrono::Local::now().naive_local());
 }
+
+#[tokio::test]
+async fn telegraph_only_subscription_defers_without_advancing_cursor_when_telegraph_unavailable() {
+    let repo = Arc::new(tests_helpers::setup_test_db().await.unwrap());
+    setup_chat(&repo, -100, true).await;
+    let task = repo
+        .get_or_create_task(
+            TaskType::Ehentai,
+            "eh:artist:tg-only-unavailable".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    let sub = repo
+        .upsert_subscription(
+            -100,
+            task.id,
+            crate::db::types::TagFilter::default(),
+            None,
+            crate::db::types::DeliveryPreference {
+                multi: Some(vec![MultiDelivery::Telegraph]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let gallery = EhGallery {
+        gid: 4401,
+        token: "tgonly4401".to_string(),
+        title: "Telegraph Only Gallery".to_string(),
+        title_jpn: None,
+        category: "Doujinshi".to_string(),
+        thumb: "https://ehgt.org/t/4401.jpg".to_string(),
+        uploader: "tester".to_string(),
+        posted: 1_700_004_401,
+        filecount: 12,
+        filesize: 2048,
+        expunged: false,
+        rating: 4.5,
+        tags: vec!["artist:tg-only-unavailable".to_string()],
+    };
+    let server = MockServer::start().await;
+    let unavailable_engine = EhEngine::new(
+        Arc::clone(&repo),
+        make_eh_client(&server),
+        Arc::new(make_config()),
+        false,
+        60,
+    );
+
+    unavailable_engine
+        .process_eh_sub_with_slots(&sub, std::slice::from_ref(&gallery), 3)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        eh_download_queue::Entity::find()
+            .count(repo.db())
+            .await
+            .unwrap(),
+        0
+    );
+    let sub_after_defer = repo
+        .list_subscriptions_by_task(task.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let state = eh_tag_subscription_state(&sub_after_defer).unwrap();
+    assert!(state.pushed_gids.is_empty());
+    assert_eq!(state.latest_posted_ts, 0);
+    assert_eq!(state.pending_galleries.len(), 1);
+    assert_eq!(state.pending_galleries[0].gid, 4401);
+
+    // Draining backlog while Telegraph is still unavailable must keep it pending.
+    let (_, still_deferred, _) = unavailable_engine
+        .drain_pending_backlog(&sub_after_defer, state, 3)
+        .await
+        .unwrap();
+    assert!(still_deferred.pushed_gids.is_empty());
+    assert_eq!(still_deferred.latest_posted_ts, 0);
+    assert_eq!(still_deferred.pending_galleries.len(), 1);
+
+    // Once Telegraph recovers, draining backlog enqueues the gallery and advances cursor.
+    let recovered_engine = EhEngine::new(
+        Arc::clone(&repo),
+        make_eh_client(&server),
+        Arc::new(make_config()),
+        true,
+        60,
+    );
+    let (_, drained, _) = recovered_engine
+        .drain_pending_backlog(&sub_after_defer, still_deferred, 3)
+        .await
+        .unwrap();
+    assert_eq!(drained.pushed_gids, vec![4401]);
+    assert_eq!(drained.latest_posted_ts, 1_700_004_401);
+    assert!(drained.pending_galleries.is_empty());
+    assert_eq!(
+        eh_download_queue::Entity::find()
+            .count(repo.db())
+            .await
+            .unwrap(),
+        1
+    );
+}

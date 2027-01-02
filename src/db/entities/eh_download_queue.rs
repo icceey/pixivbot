@@ -2,11 +2,11 @@ use crate::db::types::EhDeliveryModes;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// Download queue entry for e-hentai archives.
+/// Download queue entry for E-Hentai deliveries.
 ///
-/// Entries are enqueued by EhEngine (subscription scans) or by `/edl` (direct
-/// download). The EhDownloadProcessor drains pending entries with rate-limit
-/// enforcement.
+/// Entries are enqueued by `EhEngine` (subscription scans) or by `/download`
+/// and `/telegraph` (direct requests). Shared EH workers download, upload,
+/// and publish pending entries with rate-limit enforcement.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "eh_download_queue")]
 pub struct Model {

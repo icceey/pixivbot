@@ -1495,3 +1495,199 @@ async fn terminal_delivery_reenqueue_starts_a_clean_requested_wave() {
         "the clean terminal re-enqueue must start a claimable new wave"
     );
 }
+
+#[tokio::test]
+async fn ledger_merge_protects_direct_download_and_strips_duplicate_subscription_surfaces() {
+    let repo = tests_helpers::setup_test_db().await.unwrap();
+    let variant = EhGalleryVariant::archive("1280x");
+    let sent_at = Local::now().naive_local();
+
+    // 1. Subscription merge with ledger archive_sent_at must NOT clobber an active direct
+    //    download's archive_sent_at, nor reset it on a subscription fingerprint change.
+    seed_push_ledger(&repo, -100, 8851, Some(sent_at), None).await;
+    let direct = repo
+        .enqueue_eh_download(
+            -100,
+            8851,
+            "tok",
+            "Direct Zip",
+            false,
+            SOURCE_DIRECT,
+            &variant,
+            Some("fp-1"),
+            true,
+            Some(&EhDeliveryModes {
+                single: Vec::new(),
+                multi: vec![MultiDelivery::Zip],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let merged_direct = repo
+        .enqueue_eh_subscription_download(
+            -100,
+            101,
+            8851,
+            "tok",
+            "Sub Zip+TG",
+            true,
+            &variant,
+            Some("fp-2"),
+            true,
+            Some(&EhDeliveryModes {
+                single: Vec::new(),
+                multi: vec![MultiDelivery::Zip, MultiDelivery::Telegraph],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged_direct.id, direct.id);
+    assert_eq!(merged_direct.source, SOURCE_DIRECT);
+    assert!(
+        merged_direct.archive_sent_at.is_none(),
+        "subscription ledger premark must not suppress an active direct ZIP"
+    );
+    assert!(merged_direct.telegraph);
+    assert_eq!(
+        merged_direct.parsed_delivery_modes().unwrap().multi,
+        vec![MultiDelivery::Zip, MultiDelivery::Telegraph]
+    );
+
+    // 2. Direct merge into an active publishing subscription row clears subscription premarks
+    //    only for the surfaces explicitly requested by the direct request.
+    seed_push_ledger(&repo, -100, 8852, Some(sent_at), None).await;
+    let sub_legacy = repo
+        .enqueue_eh_subscription_download(
+            -100,
+            102,
+            8852,
+            "tok",
+            "Legacy Sub",
+            true,
+            &variant,
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sub_legacy.archive_sent_at, Some(sent_at));
+    eh_download_queue::Entity::update_many()
+        .col_expr(
+            eh_download_queue::Column::Status,
+            Expr::value(DELIVERY_STATUS_PUBLISHING),
+        )
+        .filter(eh_download_queue::Column::Id.eq(sub_legacy.id))
+        .exec(repo.db())
+        .await
+        .unwrap();
+    let promoted = repo
+        .enqueue_eh_download(
+            -100,
+            8852,
+            "tok",
+            "Direct Zip",
+            false,
+            SOURCE_DIRECT,
+            &variant,
+            None,
+            true,
+            Some(&EhDeliveryModes {
+                single: Vec::new(),
+                multi: vec![MultiDelivery::Zip],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(promoted.id, sub_legacy.id);
+    assert_eq!(promoted.status, DELIVERY_STATUS_PUBLISHING);
+    assert_eq!(promoted.source, SOURCE_DIRECT);
+    assert!(
+        promoted.archive_sent_at.is_none(),
+        "explicit direct ZIP request must clear subscription ledger archive_sent_at"
+    );
+
+    // 3. Subscription merging into an active publishing subscription row strips ledger-sent
+    //    Zip and Telegraph surfaces without polluting telegraph_subscription_ids.
+    seed_push_ledger(&repo, -100, 8853, Some(sent_at), Some(sent_at)).await;
+    let sub1 = repo
+        .enqueue_eh_subscription_download(
+            -100,
+            201,
+            8853,
+            "tok",
+            "Sub1 Album",
+            false,
+            &variant,
+            None,
+            true,
+            Some(&EhDeliveryModes {
+                single: Vec::new(),
+                multi: vec![MultiDelivery::Album],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    eh_download_queue::Entity::update_many()
+        .col_expr(
+            eh_download_queue::Column::Status,
+            Expr::value(DELIVERY_STATUS_PUBLISHING),
+        )
+        .filter(eh_download_queue::Column::Id.eq(sub1.id))
+        .exec(repo.db())
+        .await
+        .unwrap();
+    let sub2_merged = repo
+        .enqueue_eh_subscription_download(
+            -100,
+            202,
+            8853,
+            "tok",
+            "Sub2 Zip+Album+TG",
+            true,
+            &variant,
+            None,
+            true,
+            Some(&EhDeliveryModes {
+                single: Vec::new(),
+                multi: vec![
+                    MultiDelivery::Zip,
+                    MultiDelivery::Album,
+                    MultiDelivery::Telegraph,
+                ],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sub2_merged.id, sub1.id);
+    assert_eq!(sub2_merged.subscription_ids.as_deref(), Some("201,202"));
+    assert!(sub2_merged.telegraph_subscription_ids.is_none());
+    assert!(!sub2_merged.telegraph);
+    assert_eq!(
+        sub2_merged.parsed_delivery_modes().unwrap().multi,
+        vec![MultiDelivery::Album]
+    );
+
+    // 4. Empty delivery modes must fail loudly instead of aliasing Ok(None) ("already pushed").
+    let empty_err = repo
+        .enqueue_eh_subscription_download(
+            -100,
+            203,
+            8854,
+            "tok",
+            "Empty Modes",
+            false,
+            &variant,
+            None,
+            false,
+            Some(&EhDeliveryModes::default()),
+        )
+        .await;
+    assert!(empty_err.is_err());
+}

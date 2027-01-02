@@ -154,8 +154,12 @@ impl Repo {
             }
         }
         for job_id in affected_job_ids {
-            self.recompute_eh_job_telegraph_requirement_in_txn(txn, job_id)
-                .await?;
+            self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
+                txn,
+                job_id,
+                send_archive,
+            )
+            .await?;
             self.evaluate_eh_job_liveness_in_txn(txn, job_id, send_archive)
                 .await?;
         }
@@ -339,8 +343,12 @@ impl Repo {
                         .context("Failed to soft-cancel inactive EH download")?;
                     if result.rows_affected == 1 {
                         if let Some(job_id) = row.job_id {
-                            self.recompute_eh_job_telegraph_requirement_in_txn(&txn, job_id)
-                                .await?;
+                            self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
+                                &txn,
+                                job_id,
+                                send_archive,
+                            )
+                            .await?;
                             self.evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
                                 .await?;
                         }

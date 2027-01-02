@@ -275,6 +275,16 @@ impl EhEngine {
                 continue;
             }
             let modes = self.effective_delivery_modes(sub, pending.effective_filecount());
+            if !modes.needs_archive() && !modes.needs_media() && !modes.needs_telegraph() {
+                warn!(
+                    sub_id = sub.id,
+                    chat_id = sub.chat_id,
+                    gid = pending.gid,
+                    "Deferring pending EH gallery: no enabled delivery surface"
+                );
+                still_pending.push(pending);
+                continue;
+            }
             let consumed_slot = match self
                 .repo
                 .enqueue_eh_subscription_download(
@@ -435,6 +445,16 @@ impl EhEngine {
                 continue;
             }
             let modes = self.effective_delivery_modes(sub, gallery.effective_filecount());
+            if !modes.needs_archive() && !modes.needs_media() && !modes.needs_telegraph() {
+                warn!(
+                    sub_id = sub.id,
+                    chat_id = sub.chat_id,
+                    gid = gallery.gid,
+                    "Deferring EH gallery: no enabled delivery surface"
+                );
+                state.pending_galleries.push(gallery);
+                continue;
+            }
             let consumed_slot = match self
                 .repo
                 .enqueue_eh_subscription_download(

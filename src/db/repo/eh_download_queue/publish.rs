@@ -297,19 +297,6 @@ impl Repo {
         Ok(Some(EhDeliveryClaim { delivery, job }))
     }
 
-    /// Check whether a claimed delivery still has a live owner. Subscription
-    /// ownership uses the existing cancellation-safe check; direct deliveries
-    /// remain active while their expected claim status survives.
-    pub async fn eh_delivery_is_active(
-        &self,
-        delivery_id: i32,
-        expected_status: &str,
-        send_archive: bool,
-    ) -> Result<bool> {
-        self.eh_download_is_active(delivery_id, expected_status, send_archive)
-            .await
-    }
-
     /// Release a claimed delivery without burning a retry. A positive delay is
     /// required so a tick that is refilling workers cannot reclaim it forever.
     pub async fn defer_eh_delivery_publish(
@@ -414,8 +401,12 @@ impl Repo {
                 }
                 if terminal {
                     if let Some(job_id) = delivery.job_id {
-                        self.recompute_eh_job_telegraph_requirement_in_txn(&txn, job_id)
-                            .await?;
+                        self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
+                            &txn,
+                            job_id,
+                            send_archive,
+                        )
+                        .await?;
                         self.evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
                             .await?;
                     }
@@ -606,8 +597,12 @@ impl Repo {
                         delivery_id
                     );
                 }
-                self.recompute_eh_job_telegraph_requirement_in_txn(&txn, expected_job_id)
-                    .await?;
+                self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
+                    &txn,
+                    expected_job_id,
+                    send_archive,
+                )
+                .await?;
                 self.evaluate_eh_job_liveness_in_txn(&txn, expected_job_id, send_archive)
                     .await?;
                 eh_download_queue::Entity::find_by_id(delivery_id)

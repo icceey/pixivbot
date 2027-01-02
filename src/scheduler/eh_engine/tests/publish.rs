@@ -64,7 +64,13 @@ async fn markerless_publish_claim_rebinds_to_direct_original_before_chat_lock() 
         None,
         Arc::new(make_config()),
     );
-    worker.process_claimed(old_claim).await.unwrap();
+    worker
+        .process_claimed(
+            old_claim,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
     assert!(
         tg_server.received_requests().await.unwrap().is_empty(),
         "the stale publisher must re-read the re-bound delivery and send nothing"
@@ -262,7 +268,10 @@ async fn test_publish_skips_entry_canceled_after_claim() {
         None,
         config,
     );
-    worker.process_claimed(claimed).await.unwrap();
+    worker
+        .process_claimed(claimed, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .await
+        .unwrap();
 
     let model = eh_download_queue::Entity::find_by_id(entry.id)
         .one(repo.db())
@@ -696,7 +705,10 @@ async fn missing_ready_zip_resets_one_job_generation_for_all_archive_consumers()
         Arc::new(make_config()),
     );
 
-    worker.process_claimed(claim).await.unwrap();
+    worker
+        .process_claimed(claim, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .await
+        .unwrap();
 
     assert!(
         repo.get_next_eh_delivery_for_publish(true)
@@ -1655,4 +1667,188 @@ async fn single_page_gallery_follows_single_photo_and_file_without_telegraph_upl
         Some(EhCleanupFinalizeOutcome::CleanRetired)
     );
     assert!(!std::path::Path::new(&shared_zip_path).exists());
+}
+
+#[tokio::test]
+async fn partial_direct_media_failure_and_timeout_mark_media_sent_without_replaying() {
+    struct BodyLossyContains(&'static str);
+    impl wiremock::Match for BodyLossyContains {
+        fn matches(&self, request: &wiremock::Request) -> bool {
+            String::from_utf8_lossy(&request.body).contains(self.0)
+        }
+    }
+
+    // Case 1: Page 1 succeeds, page 2 fails with HTTP 400 -> media_sent_at is committed,
+    // Telegraph still delivers, and page 1 is never replayed.
+    let repo = Arc::new(tests_helpers::setup_test_db().await.unwrap());
+    setup_chat(&repo, -100, true).await;
+    let tg_server = MockServer::start().await;
+    let eh_server = MockServer::start().await;
+    let temp = tempfile::tempdir().unwrap();
+    let zip_path = temp.path().join("partial-media.zip");
+    create_test_zip(&zip_path, 2);
+
+    let delivery = repo
+        .enqueue_eh_download(
+            -100,
+            97_301,
+            "tok97301",
+            "Partial Media",
+            true,
+            SOURCE_DIRECT,
+            &EhGalleryVariant::archive("1280x"),
+            None,
+            false,
+            Some(&crate::db::types::EhDeliveryModes {
+                single: Vec::new(),
+                multi: vec![MultiDelivery::File, MultiDelivery::Telegraph],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let job_id = delivery.job_id.unwrap();
+    eh_gallery_jobs::Entity::update_many()
+        .set(eh_gallery_jobs::ActiveModel {
+            status: Set(JOB_STATUS_DOWNLOADED.to_string()),
+            zip_path: Set(Some(zip_path.to_str().unwrap().to_string())),
+            telegraph_status: Set(TELEGRAPH_STATUS_READY.to_string()),
+            telegraph_url: Set(Some("https://telegra.ph/partial-media".to_string())),
+            ..Default::default()
+        })
+        .filter(eh_gallery_jobs::Column::Id.eq(job_id))
+        .exec(repo.db())
+        .await
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendDocument"))
+        .and(BodyLossyContains("page000.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": {"message_id": 71, "date": 1700000000, "chat": {"id": -100, "type": "private"}}
+        })))
+        .expect(1)
+        .mount(&tg_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendDocument"))
+        .and(BodyLossyContains("page001.jpg"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "ok": false,
+            "description": "page 2 rejected"
+        })))
+        .expect(1)
+        .mount(&tg_server)
+        .await;
+    mock_tg_send_message(&tg_server).await;
+
+    let worker = EhPublishWorker::new(
+        Arc::clone(&repo),
+        make_notifier(&tg_server),
+        make_eh_client(&eh_server),
+        None,
+        Arc::new(make_config()),
+    );
+    worker.tick(None).await.unwrap();
+    tg_server.verify().await;
+
+    let done = eh_download_queue::Entity::find_by_id(delivery.id)
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, STATUS_DONE);
+    assert!(done.media_sent_at.is_some());
+    assert!(done.telegraph_sent_at.is_some());
+
+    // Case 2: Page 1 succeeds, page 2 stalls past publish_timeout_sec -> timeout recovery
+    // marks media sent and finishes the delivery without replaying page 1.
+    let tg_timeout_server = MockServer::start().await;
+    let delivery_timeout = repo
+        .enqueue_eh_download(
+            -100,
+            97_302,
+            "tok97302",
+            "Timeout Media",
+            false,
+            SOURCE_DIRECT,
+            &EhGalleryVariant::archive("1280x"),
+            None,
+            false,
+            Some(&crate::db::types::EhDeliveryModes {
+                single: Vec::new(),
+                multi: vec![MultiDelivery::File],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let timeout_job_id = delivery_timeout.job_id.unwrap();
+    eh_gallery_jobs::Entity::update_many()
+        .set(eh_gallery_jobs::ActiveModel {
+            status: Set(JOB_STATUS_DOWNLOADED.to_string()),
+            zip_path: Set(Some(zip_path.to_str().unwrap().to_string())),
+            ..Default::default()
+        })
+        .filter(eh_gallery_jobs::Column::Id.eq(timeout_job_id))
+        .exec(repo.db())
+        .await
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendDocument"))
+        .and(BodyLossyContains("page000.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": {"message_id": 72, "date": 1700000000, "chat": {"id": -100, "type": "private"}}
+        })))
+        .expect(1)
+        .mount(&tg_timeout_server)
+        .await;
+    let page2_received = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&page2_received);
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendDocument"))
+        .and(BodyLossyContains("page001.jpg"))
+        .respond_with(move |_: &wiremock::Request| {
+            notify.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(3600))
+        })
+        .expect(1)
+        .mount(&tg_timeout_server)
+        .await;
+
+    let mut cfg = make_config();
+    cfg.publish_concurrency = 1;
+    cfg.publish_timeout_sec = 5;
+    let timeout_worker = EhPublishWorker::new(
+        Arc::clone(&repo),
+        make_notifier(&tg_timeout_server),
+        make_eh_client(&eh_server),
+        None,
+        Arc::new(cfg),
+    );
+    let tick = tokio::spawn(async move { timeout_worker.tick(None).await });
+    tokio::time::timeout(Duration::from_secs(5), page2_received.notified())
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    let err = tokio::time::timeout(Duration::from_secs(10), tick)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("timed out"));
+    tg_timeout_server.verify().await;
+
+    let finished = eh_download_queue::Entity::find_by_id(delivery_timeout.id)
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.status, STATUS_DONE);
+    assert!(finished.media_sent_at.is_some());
 }

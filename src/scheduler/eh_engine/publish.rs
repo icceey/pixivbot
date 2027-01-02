@@ -15,6 +15,7 @@ use crate::scheduler::helpers::{get_chat_if_should_notify, sleep_or_shutdown};
 use anyhow::{Context, Result};
 use eh_client::EhClient;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -48,9 +49,17 @@ fn extract_uploadable_zip_images(
         } else {
             sanitized
         };
+        let ext = Path::new(&display_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "jpg".to_string());
         let disk_path = temp_dir
             .path()
-            .join(format!("{:04}_{}", extracted.len(), display_name));
+            .join(format!("{:04}.{ext}", extracted.len()));
         let mut out = std::fs::File::create(&disk_path)
             .with_context(|| format!("Failed to create extracted image {}", disk_path.display()))?;
         std::io::copy(&mut entry, &mut out)
@@ -144,14 +153,21 @@ impl EhPublishWorker {
                             config: Arc::clone(&self.config),
                         };
                         let delivery = claim.delivery.clone();
+                        let media_sent_any = Arc::new(AtomicBool::new(false));
+                        let task_media_sent_any = Arc::clone(&media_sent_any);
                         let task = tasks.spawn(async move {
                             // Dropping the timed-out future releases its chat lock before
                             // the supervisor can retry it. Do not detach the send task.
-                            tokio::time::timeout(timeout, worker.process_claimed(claim))
-                                .await
-                                .context("EH publish delivery timed out; Telegram acceptance may be unknown")?
+                            tokio::time::timeout(
+                                timeout,
+                                worker.process_claimed(claim, task_media_sent_any),
+                            )
+                            .await
+                            .context(
+                                "EH publish delivery timed out; Telegram acceptance may be unknown",
+                            )?
                         });
-                        claims.insert(task.id(), delivery);
+                        claims.insert(task.id(), (delivery, media_sent_any));
                     }
                     Ok(None) => break,
                     Err(error) => {
@@ -171,7 +187,7 @@ impl EhPublishWorker {
             let result = tokio::select! {
                 result = tasks.join_next_with_id() => result.expect("publish tasks are nonempty"),
                 _ = maintenance.tick() => {
-                    let active_ids: Vec<_> = claims.values().map(|delivery| delivery.id).collect();
+                    let active_ids: Vec<_> = claims.values().map(|(delivery, _)| delivery.id).collect();
                     match self.repo.reset_stale_eh_publish_deliveries(
                         chrono::Local::now().naive_local()
                             - chrono::Duration::seconds(timeout.as_secs() as i64),
@@ -191,7 +207,8 @@ impl EhPublishWorker {
                     Err(anyhow::Error::new(error).context("shared EH publish task join failed")),
                 ),
             };
-            let delivery = claims.remove(&id).expect("every publish task has a claim");
+            let (delivery, media_sent_any) =
+                claims.remove(&id).expect("every publish task has a claim");
             if let Err(error) = result {
                 error!(
                     "Shared EH publish delivery {} failed: {:#}",
@@ -206,7 +223,27 @@ impl EhPublishWorker {
                     .get_eh_delivery_publish_claim(&delivery, self.config.default_sends_archive())
                     .await
                 {
-                    Ok(Some(claim)) => {
+                    Ok(Some(mut claim)) => {
+                        if media_sent_any.load(Ordering::Acquire)
+                            && claim.delivery.needs_pending_media()
+                        {
+                            warn!(
+                                "EH publish delivery {} (chat {}) failed/timed out after Telegram accepted direct media; marking media sent to avoid replaying from page 1",
+                                claim.delivery.id, claim.delivery.chat_id
+                            );
+                            match self.repo.mark_eh_media_delivery_sent(&claim.delivery).await {
+                                Ok(()) => {
+                                    claim.delivery.media_sent_at =
+                                        Some(chrono::Local::now().naive_local());
+                                }
+                                Err(mark_error) => {
+                                    error!(
+                                        "Failed to mark partial EH media delivery {} sent during recovery: {:#}",
+                                        delivery.id, mark_error
+                                    );
+                                }
+                            }
+                        }
                         let delivered = claim
                             .delivery
                             .all_required_surfaces_sent(self.config.default_sends_archive());
@@ -248,7 +285,11 @@ impl EhPublishWorker {
         }
     }
 
-    pub(super) async fn process_claimed(&self, claim: EhDeliveryClaim) -> Result<()> {
+    pub(super) async fn process_claimed(
+        &self,
+        claim: EhDeliveryClaim,
+        media_sent_any: Arc<AtomicBool>,
+    ) -> Result<()> {
         let _chat_guard = EH_CHAT_LOCKS.lock_chat(claim.delivery.chat_id).await;
         let Some(EhDeliveryClaim { delivery, job }) = self
             .repo
@@ -259,7 +300,7 @@ impl EhPublishWorker {
         };
         if !self
             .repo
-            .eh_delivery_is_active(
+            .eh_download_is_active(
                 delivery.id,
                 STATUS_PUBLISHING,
                 self.config.default_sends_archive(),
@@ -347,13 +388,26 @@ impl EhPublishWorker {
                     .expect("local artifact path checked before media delivery"),
             );
             if let Err(error) = self
-                .deliver_direct_media(chat_id, &delivery, zip_path, chat.blur_sensitive_tags)
+                .deliver_direct_media(
+                    chat_id,
+                    &delivery,
+                    zip_path,
+                    chat.blur_sensitive_tags,
+                    &media_sent_any,
+                )
                 .await
                 .context("Failed to send EH direct media")
             {
-                self.retry_delivery_after_send_failure(&delivery, &error)
-                    .await?;
-                return Ok(());
+                if media_sent_any.load(Ordering::Acquire) {
+                    warn!(
+                        "EH direct media for delivery {} (chat {}) partially failed after Telegram accepted earlier items; marking media sent to avoid replaying from page 1: {:#}",
+                        delivery.id, delivery.chat_id, error
+                    );
+                } else {
+                    self.retry_delivery_after_send_failure(&delivery, &error)
+                        .await?;
+                    return Ok(());
+                }
             }
             self.repo.mark_eh_media_delivery_sent(&delivery).await?;
         }
@@ -503,6 +557,7 @@ impl EhPublishWorker {
         delivery: &eh_download_queue::Model,
         zip_path: &Path,
         has_spoiler: bool,
+        media_sent_any: &AtomicBool,
     ) -> Result<()> {
         let modes = delivery
             .parsed_delivery_modes()
@@ -518,8 +573,15 @@ impl EhPublishWorker {
         );
 
         let caption = self.build_caption(delivery);
-        self.send_extracted_images(chat_id, &modes, &images, &caption, has_spoiler)
-            .await
+        self.send_extracted_images(
+            chat_id,
+            &modes,
+            &images,
+            &caption,
+            has_spoiler,
+            media_sent_any,
+        )
+        .await
     }
 
     async fn send_extracted_images(
@@ -529,6 +591,7 @@ impl EhPublishWorker {
         images: &[(PathBuf, String)],
         caption: &str,
         has_spoiler: bool,
+        media_sent_any: &AtomicBool,
     ) -> Result<()> {
         let mut sent_any = false;
         if let [(path, filename)] = images {
@@ -562,6 +625,9 @@ impl EhPublishWorker {
                                 silent,
                             )
                             .await;
+                        if !result.succeeded_indices.is_empty() {
+                            media_sent_any.store(true, Ordering::Release);
+                        }
                         anyhow::ensure!(
                             result.is_complete_success(),
                             "Failed to send EH single photo"
@@ -572,6 +638,7 @@ impl EhPublishWorker {
                             .send_document(chat_id, path, filename, mode_caption, silent)
                             .await
                             .context("Failed to send EH single image document")?;
+                        media_sent_any.store(true, Ordering::Release);
                     }
                 }
                 sent_any = true;
@@ -617,6 +684,9 @@ impl EhPublishWorker {
                             sent_any,
                         )
                         .await;
+                    if !result.succeeded_indices.is_empty() {
+                        media_sent_any.store(true, Ordering::Release);
+                    }
                     anyhow::ensure!(
                         result.is_complete_success(),
                         "Failed to send EH album ({}/{} images failed)",
@@ -638,6 +708,7 @@ impl EhPublishWorker {
                                     images.len()
                                 )
                             })?;
+                        media_sent_any.store(true, Ordering::Release);
                     }
                 }
                 MultiDelivery::Zip | MultiDelivery::Telegraph => {}

@@ -97,38 +97,82 @@ pub(crate) fn migrate_file(
     match mode {
         OutputMode::Stdout => Ok((report, Some(migrated))),
         OutputMode::File(out_path) => {
+            let source_permissions = std::fs::metadata(input)
+                .with_context(|| format!("Failed to read metadata for '{}'", input.display()))?
+                .permissions();
             if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).with_context(|| {
                     format!("Failed to create output directory '{}'", parent.display())
                 })?;
             }
-            std::fs::write(out_path, &migrated).with_context(|| {
-                format!(
-                    "Failed to write migrated config to '{}'",
-                    out_path.display()
-                )
-            })?;
+            write_file_with_permissions(out_path, &migrated, &source_permissions).with_context(
+                || {
+                    format!(
+                        "Failed to write migrated config to '{}'",
+                        out_path.display()
+                    )
+                },
+            )?;
             Ok((report, None))
         }
         OutputMode::InPlace => {
             if report.has_changes() {
+                let source_permissions = std::fs::metadata(input)
+                    .with_context(|| format!("Failed to read metadata for '{}'", input.display()))?
+                    .permissions();
                 let backup_path = backup_path_for(input);
-                std::fs::write(&backup_path, &original).with_context(|| {
-                    format!("Failed to create backup file '{}'", backup_path.display())
-                })?;
-                write_atomically(input, &migrated)?;
+                write_file_with_permissions(&backup_path, &original, &source_permissions)
+                    .with_context(|| {
+                        format!("Failed to create backup file '{}'", backup_path.display())
+                    })?;
+                write_atomically(input, &migrated, &source_permissions)?;
             }
             Ok((report, None))
         }
     }
 }
 
-fn write_atomically(target: &Path, contents: &str) -> Result<()> {
+fn write_file_with_permissions(
+    path: &Path,
+    contents: &str,
+    permissions: &std::fs::Permissions,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mode = permissions.mode() & 0o777;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.write_all(contents.as_bytes())?;
+        file.flush()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = permissions;
+        std::fs::write(path, contents)
+    }
+}
+
+fn write_atomically(
+    target: &Path,
+    contents: &str,
+    permissions: &std::fs::Permissions,
+) -> Result<()> {
     let mut tmp_os = target.as_os_str().to_os_string();
     tmp_os.push(".migrate.tmp");
     let tmp_path = PathBuf::from(tmp_os);
-    std::fs::write(&tmp_path, contents)
-        .with_context(|| format!("Failed to write temporary file '{}'", tmp_path.display()))?;
+    if let Err(err) = write_file_with_permissions(&tmp_path, contents, permissions) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("Failed to write temporary file '{}'", tmp_path.display()));
+    }
     if let Err(err) = std::fs::rename(&tmp_path, target) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
@@ -245,4 +289,40 @@ fn format_report(args: &MigrateArgs, report: &MigrationReport) -> String {
     );
 
     out
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn migrate_file_preserves_restricted_unix_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("config.toml");
+        let legacy = "[telegram]\nbot_token = \"secret\"\n[database]\nurl = \"sqlite::memory:\"\n[content]\nimage_size = \"large\"\n";
+        std::fs::write(&src, legacy).unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let out = dir.path().join("out.toml");
+        std::fs::write(&out, "old").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        migrate_file(&src, &OutputMode::File(out.clone())).unwrap();
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        migrate_file(&src, &OutputMode::InPlace).unwrap();
+        assert_eq!(
+            std::fs::metadata(&src).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bak = backup_path_for(&src);
+        assert_eq!(
+            std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }

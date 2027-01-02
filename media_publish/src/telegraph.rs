@@ -463,6 +463,25 @@ impl TelegraphClient {
         .await
     }
 
+    /// Create a complete multi-page gallery using URL pairs or return an error
+    /// if any page cannot be created.
+    pub async fn create_gallery_page_with_url_pairs_strict(
+        &self,
+        title: &str,
+        image_urls: &[TelegraphImageUrlPair],
+        preview_gateway_url: Option<&str>,
+        public_gateway_url: Option<&str>,
+    ) -> Result<TelegraphGalleryPageResult> {
+        self.create_gallery_page_with_url_pairs_inner(
+            title,
+            image_urls,
+            preview_gateway_url,
+            public_gateway_url,
+            false,
+        )
+        .await
+    }
+
     async fn create_gallery_page_with_url_pairs_inner(
         &self,
         title: &str,

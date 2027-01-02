@@ -26,8 +26,8 @@ impl std::fmt::Display for TelegraphPublishStage {
 
 /// Upload local image files in batches of 5 and create a Telegraph gallery page.
 ///
-/// When `rewrite_config` is `Some`, creates the page using preview gateway URLs via
-/// `create_gallery_page_with_url_pairs` so callers can enqueue a delayed gateway rewrite.
+/// When `rewrite_config` is `Some`, creates the page strictly using preview gateway URLs via
+/// `create_gallery_page_with_url_pairs_strict` so callers can enqueue a delayed gateway rewrite.
 /// Otherwise creates the page strictly using public URLs via `create_gallery_page_strict`.
 pub async fn publish_images_to_telegraph(
     publisher: &TelegraphPublisher,
@@ -72,7 +72,7 @@ pub async fn publish_images_to_telegraph(
     if let Some(cfg) = rewrite_config {
         publisher
             .client
-            .create_gallery_page_with_url_pairs(
+            .create_gallery_page_with_url_pairs_strict(
                 title,
                 &all_url_pairs,
                 Some(cfg.preview_gateway_url.as_str()),
