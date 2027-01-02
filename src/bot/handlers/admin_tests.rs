@@ -1334,3 +1334,66 @@ async fn clear_confirmation_is_bound_expiring_and_consumed_once() {
         ["new"]
     );
 }
+
+#[tokio::test]
+async fn setadmin_and_unsetadmin_sync_target_user_command_menu_without_failing_on_api_error() {
+    let (server, bot, handler) = fixture().await;
+
+    Mock::given(path("/botfake_token/SetMyCommands"))
+        .and(body_partial_json(json!({
+            "scope": {"type": "chat", "chat_id": 2}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(path("/botfake_token/DeleteMyCommands"))
+        .and(body_partial_json(json!({
+            "scope": {"type": "chat", "chat_id": 2}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1. `/setadmin 2` persists Admin and calls SetMyCommands for chat_id=2.
+    command(
+        &handler,
+        &bot,
+        message(-100, 1),
+        Command::SetAdmin("2".into()),
+    )
+    .await;
+    assert_eq!(role(&handler.repo, 2).await, UserRole::Admin);
+
+    // 2. `/unsetadmin 2` persists User and calls DeleteMyCommands for chat_id=2.
+    command(
+        &handler,
+        &bot,
+        message(-100, 1),
+        Command::UnsetAdmin("2".into()),
+    )
+    .await;
+    assert_eq!(role(&handler.repo, 2).await, UserRole::User);
+
+    // 3. When Telegram returns 400 on SetMyCommands, role update still persists and succeeds.
+    Mock::given(path("/botfake_token/SetMyCommands"))
+        .and(body_partial_json(json!({
+            "scope": {"type": "chat", "chat_id": 3}
+        })))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ok": false, "error_code": 400, "description": "Bad Request: chat not found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    command(
+        &handler,
+        &bot,
+        message(-100, 1),
+        Command::SetAdmin("3".into()),
+    )
+    .await;
+    assert_eq!(role(&handler.repo, 3).await, UserRole::Admin);
+}

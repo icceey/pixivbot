@@ -23,13 +23,9 @@ impl Model {
     }
 }
 
-// Consumed by Milestone 3 `/queue` command.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
 pub struct ActiveCollectionJob {
     pub id: i64,
-    pub chat_id: i64,
-    pub user_id: i64,
     pub source: String,
     pub telegraph: bool,
     pub outputs: Option<String>,
@@ -39,7 +35,6 @@ pub struct ActiveCollectionJob {
     pub next_retry_at: Option<i64>,
 }
 
-#[allow(dead_code)]
 impl ActiveCollectionJob {
     pub fn effective_outputs(&self) -> Vec<MultiDelivery> {
         resolve_collection_outputs(self.id, self.telegraph, self.outputs.as_deref())

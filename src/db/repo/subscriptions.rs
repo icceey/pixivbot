@@ -8,6 +8,26 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, Set, TransactionTrait,
 };
 
+/// Returned when rebinding a subscription would collide with an existing
+/// `(chat_id, task_id)` row in the same chat.
+#[derive(Debug, Clone, Copy)]
+pub struct SubscriptionCollisionError {
+    pub chat_id: i64,
+    pub task_id: i32,
+}
+
+impl std::fmt::Display for SubscriptionCollisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Subscription collision: chat {} already subscribes to task {}",
+            self.chat_id, self.task_id
+        )
+    }
+}
+
+impl std::error::Error for SubscriptionCollisionError {}
+
 fn normalize_and_validate_subscription_config(
     filter_config: Option<SubscriptionFilter>,
     delivery: DeliveryPreference,
@@ -107,8 +127,6 @@ impl Repo {
         Ok(found.and_then(|(sub, task)| task.map(|t| (sub, t))))
     }
 
-    // Consumed by Milestone 3 `/edit` command and future subscription UI.
-    #[allow(dead_code)]
     pub async fn update_subscription_config(
         &self,
         chat_id: i64,
@@ -149,8 +167,6 @@ impl Repo {
     /// Preserves `subscriptions.id` and `latest_data` so persisted scheduler progress
     /// and message references remain intact. Rejects collisions if `(chat_id, new_task_id)`
     /// already exists on another subscription row.
-    // Consumed by Milestone 3 `/edit` command and future subscription UI.
-    #[allow(dead_code)]
     pub async fn rebind_subscription_task_and_config(
         &self,
         chat_id: i64,
@@ -192,11 +208,10 @@ impl Repo {
                 .await
                 .context("Failed to check subscription rebind collision")?;
             if collision > 0 {
-                anyhow::bail!(
-                    "Subscription collision: chat {} already subscribes to task {}",
+                return Err(anyhow::Error::new(SubscriptionCollisionError {
                     chat_id,
-                    new_task_id
-                );
+                    task_id: new_task_id,
+                }));
             }
         }
 
@@ -244,19 +259,6 @@ impl Repo {
             .all(&self.db)
             .await
             .context("Failed to list subscriptions by task")
-    }
-
-    pub async fn get_subscription_by_chat_task(
-        &self,
-        chat_id: i64,
-        task_id: i32,
-    ) -> Result<Option<subscriptions::Model>> {
-        subscriptions::Entity::find()
-            .filter(subscriptions::Column::ChatId.eq(chat_id))
-            .filter(subscriptions::Column::TaskId.eq(task_id))
-            .one(&self.db)
-            .await
-            .context("Failed to query subscription by chat and task")
     }
 
     pub async fn subscription_exists(&self, subscription_id: i32) -> Result<bool> {
@@ -460,7 +462,7 @@ mod tests {
             .is_err());
 
         // Rebind to a non-colliding task preserves id and latest_data while updating task + config.
-        let new_tags = TagFilter::parse_from_args(&["+keep", "-drop"]);
+        let new_tags = TagFilter::from_parts(vec!["keep".into()], vec!["drop".into()]);
         let new_filter = Some(SubscriptionFilter::Ehentai(EhFilter {
             min_rating: Some(4.8),
             min_rating_strict: true,

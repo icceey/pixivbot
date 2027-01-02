@@ -4,8 +4,6 @@ use crate::config::MultiDelivery;
 use anyhow::{ensure, Result};
 use sea_orm::{ConnectionTrait, DbBackend, FromQueryResult, Statement, TransactionTrait};
 
-// `ActiveCollectionJob` is re-exported for Milestone 3 `/queue` command.
-#[allow(unused_imports)]
 pub use crate::db::entities::collection_jobs::{ActiveCollectionJob, Model};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,8 +52,6 @@ impl Repo {
         Ok(result.last_insert_id() as i64)
     }
 
-    // Consumed by Milestone 3 `/queue` command.
-    #[allow(dead_code)]
     pub async fn list_active_collection_jobs_by_chat(
         &self,
         chat_id: i64,
@@ -63,7 +59,7 @@ impl Repo {
         Ok(ActiveCollectionJob::find_by_statement(
             Statement::from_sql_and_values(
                 DbBackend::Sqlite,
-                "SELECT id, chat_id, user_id, source, telegraph, outputs, status, delivered, retry_count, next_retry_at
+                "SELECT id, source, telegraph, outputs, status, delivered, retry_count, next_retry_at
                  FROM collection_jobs
                  WHERE chat_id = ?
                  ORDER BY queue_order ASC",

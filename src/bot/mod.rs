@@ -40,11 +40,6 @@ pub async fn run(
 ) -> Result<()> {
     info!("Starting Telegram Bot...");
 
-    let has_pixiv = handler.pixiv_client.is_some();
-    let has_booru = !handler.booru_registry.is_empty();
-    let has_ehentai = handler.eh_client.is_some();
-    let has_telegraph = handler.has_telegraph();
-
     info!(
         "Bot mode: {} (new chats will be {} by default)",
         if handler.is_public_mode {
@@ -73,15 +68,7 @@ pub async fn run(
     let settings_storage = SettingsStorage::default();
 
     // 设置命令可见性
-    setup_commands(
-        &bot,
-        &repo,
-        has_pixiv,
-        has_booru,
-        has_ehentai,
-        has_telegraph,
-    )
-    .await;
+    setup_commands(&bot, &handler).await;
     if *shutdown.borrow() {
         return Ok(());
     }
@@ -429,6 +416,7 @@ async fn handle_list_callback(
         page,
         target_chat_id,
         is_channel,
+        filter,
     } = action
     else {
         let _ = bot.answer_callback_query(q.id).await;
@@ -538,6 +526,7 @@ async fn handle_list_callback(
             page,
             Some(message_id),
             is_channel,
+            &filter,
         )
         .await?;
 
@@ -729,23 +718,73 @@ async fn handle_chat_migration(msg: Message, repo: Arc<Repo>) -> HandlerResult {
     Ok(())
 }
 
+/// Sync chat-scoped command menu for a single user after role changes or at startup.
+///
+/// - `Owner` / `Admin`: applies role-specific commands to `BotCommandScope::Chat { chat_id }`.
+/// - `User`: deletes the chat-scoped override so the user falls back to `Default`.
+///
+/// Logs `warn!` on Telegram API failure without failing the caller.
+pub(crate) async fn sync_user_commands(
+    bot: &ThrottledBot,
+    handler: &BotHandler,
+    user_id: i64,
+    role: UserRole,
+) {
+    let has_pixiv = handler.pixiv_client.is_some();
+    let booru_sites = handler.booru_registry.site_names();
+    let has_ehentai = handler.eh_client.is_some();
+    let has_telegraph = handler.has_telegraph();
+    let scope = BotCommandScope::Chat {
+        chat_id: teloxide::types::Recipient::Id(ChatId(user_id)),
+    };
+
+    match role {
+        UserRole::Owner => {
+            let commands =
+                Command::owner_commands(has_pixiv, &booru_sites, has_ehentai, has_telegraph);
+            if let Err(e) = bot.set_my_commands(commands).scope(scope).await {
+                warn!("Failed to set commands for Owner {}: {:#}", user_id, e);
+            } else {
+                info!("✅ Set Owner commands for user_id: {}", user_id);
+            }
+        }
+        UserRole::Admin => {
+            let commands =
+                Command::admin_commands(has_pixiv, &booru_sites, has_ehentai, has_telegraph);
+            if let Err(e) = bot.set_my_commands(commands).scope(scope).await {
+                warn!("Failed to set commands for Admin {}: {:#}", user_id, e);
+            } else {
+                info!("✅ Set Admin commands for user_id: {}", user_id);
+            }
+        }
+        UserRole::User => {
+            if let Err(e) = bot.delete_my_commands().scope(scope).await {
+                warn!(
+                    "Failed to delete chat-scoped commands for user {}: {:#}",
+                    user_id, e
+                );
+            } else {
+                info!("✅ Reset commands to default for user_id: {}", user_id);
+            }
+        }
+    }
+}
+
 /// 设置命令可见性
 /// - 普通用户看到基础命令
 /// - 群管理员在群内、数据库中的 Admin 在私聊看到管理员命令
 /// - 数据库中的 Owner 用户看到所有命令
-async fn setup_commands(
-    bot: &ThrottledBot,
-    repo: &Repo,
-    has_pixiv: bool,
-    has_booru: bool,
-    has_ehentai: bool,
-    has_telegraph: bool,
-) {
+async fn setup_commands(bot: &ThrottledBot, handler: &BotHandler) {
+    let has_pixiv = handler.pixiv_client.is_some();
+    let booru_sites = handler.booru_registry.site_names();
+    let has_ehentai = handler.eh_client.is_some();
+    let has_telegraph = handler.has_telegraph();
+
     // 1. 设置默认命令（所有用户都能看到的基础命令）
     if let Err(e) = bot
         .set_my_commands(Command::user_commands(
             has_pixiv,
-            has_booru,
+            &booru_sites,
             has_ehentai,
             has_telegraph,
         ))
@@ -760,7 +799,7 @@ async fn setup_commands(
     if let Err(e) = bot
         .set_my_commands(Command::admin_commands(
             has_pixiv,
-            has_booru,
+            &booru_sites,
             has_ehentai,
             has_telegraph,
         ))
@@ -771,35 +810,13 @@ async fn setup_commands(
     }
 
     // 2. 从数据库获取所有管理员用户，为他们设置对应的命令可见性
-    match repo.get_admin_users().await {
+    match handler.repo.get_admin_users().await {
         Ok(admin_users) => {
             for user in admin_users {
-                let commands = match user.role {
-                    UserRole::Owner => {
-                        Command::owner_commands(has_pixiv, has_booru, has_ehentai, has_telegraph)
-                    }
-                    UserRole::Admin => {
-                        Command::admin_commands(has_pixiv, has_booru, has_ehentai, has_telegraph)
-                    }
-                    UserRole::User => continue, // 不应该出现，但以防万一
-                };
-
-                if let Err(e) = bot
-                    .set_my_commands(commands)
-                    .scope(BotCommandScope::Chat {
-                        chat_id: teloxide::types::Recipient::Id(teloxide::types::ChatId(user.id)),
-                    })
-                    .await
-                {
-                    tracing::warn!(
-                        "Failed to set commands for {:?} {}: {:#}",
-                        user.role,
-                        user.id,
-                        e
-                    );
-                } else {
-                    info!("✅ Set {:?} commands for user_id: {}", user.role, user.id);
+                if matches!(user.role, UserRole::User) {
+                    continue;
                 }
+                sync_user_commands(bot, handler, user.id, user.role).await;
             }
         }
         Err(e) => {

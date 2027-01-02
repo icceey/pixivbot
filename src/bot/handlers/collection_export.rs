@@ -28,10 +28,11 @@ impl BotHandler {
                 self.collection_wakeup.notify_one();
                 match outputs {
                     [MultiDelivery::Telegraph] => {
-                        "已收到链接。稍后会在这里发送阅读链接，每组最多 50 张静态图片。".to_string()
+                        "✅ 已加入集合导出队列（<b>Telegraph</b>，每组最多 50 张静态图），使用 <code>/queue</code> 查看进度"
+                            .to_string()
                     }
                     [MultiDelivery::Zip] => {
-                        "已收到链接。稍后会在这里发送 ZIP 文件，每份最多 50 张静态图片。"
+                        "✅ 已加入集合导出队列（<b>ZIP</b>，每份最多 50 张静态图），使用 <code>/queue</code> 查看进度"
                             .to_string()
                     }
                     other => {
@@ -45,7 +46,7 @@ impl BotHandler {
                             })
                             .collect();
                         format!(
-                            "已收到链接。稍后会以 {} 方式发送，每组最多 50 张静态图片。",
+                            "✅ 已加入集合导出队列（<b>{}</b>，每组最多 50 张静态图），使用 <code>/queue</code> 查看进度",
                             labels.join(" + ")
                         )
                     }
@@ -53,10 +54,12 @@ impl BotHandler {
             }
             Err(e) => {
                 error!("Failed to queue collection for chat {chat_id}: {e:#}");
-                "❌ 暂时无法处理这个链接，请稍后重试。".to_string()
+                "❌ 暂时无法处理这个链接，请稍后重试".to_string()
             }
         };
-        bot.send_message(chat_id, text).await?;
+        bot.send_message(chat_id, text)
+            .parse_mode(teloxide::types::ParseMode::Html)
+            .await?;
         Ok(())
     }
 

@@ -17,6 +17,7 @@ mod pixiv_push;
 pub mod pixiv_tag;
 mod stats;
 mod subscriptions;
+pub use subscriptions::SubscriptionCollisionError;
 mod tasks;
 pub mod telegraph_rewrites;
 mod users;

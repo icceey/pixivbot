@@ -15,7 +15,7 @@ use crate::scheduler::{enqueue_rewrite_if_needed, publish_images_to_telegraph};
 use std::path::PathBuf;
 use teloxide::prelude::*;
 use teloxide::types::{ChatAction, ParseMode};
-use teloxide::utils::markdown;
+use teloxide::utils::html;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, warn};
 
@@ -215,8 +215,9 @@ impl BotHandler {
         if !self.has_telegraph() {
             bot.send_message(
                 chat_id,
-                "❌ Telegraph 未配置。请配置 telegraph.access_token 后重试。",
+                "❌ Telegraph 未配置，请先配置 <code>[telegraph]</code> 后重试",
             )
+            .parse_mode(ParseMode::Html)
             .await?;
             return Ok(());
         }
@@ -228,8 +229,9 @@ impl BotHandler {
         }) {
             bot.send_message(
                 chat_id,
-                "❌ /telegraph 固定输出 Telegraph 阅读页，如需指定其他输出方式请使用 /download <链接|作品ID> out=...",
+                "❌ <code>/telegraph</code> 固定输出 Telegraph 阅读页，自定义组合请改用 <code>/download</code>\n示例：<code>/download 123456789 out=zip,tg</code>",
             )
+            .parse_mode(ParseMode::Html)
             .await?;
             return Ok(());
         }
@@ -311,31 +313,28 @@ impl BotHandler {
         if illust_ids.is_empty() && booru_refs.is_empty() {
             if is_telegraph_cmd {
                 let mut usage = String::from(
-                    "用法：/telegraph <链接|作品ID> [limit=N]，或回复包含链接的消息。\n\n\
-                     支持：\n\
-                     • Pixiv 作品链接或作品 ID（含多页漫画）\n\
-                     • 集合链接与 Booru 图池（每次限 1 个链接，每组最多 50 张静态图片；Pixiv 日期榜支持 limit=1..=100）",
+                    "❌ 请提供链接或作品 ID，或回复包含链接的消息\n\
+                     示例：<code>/telegraph 123456789</code>\n\n\
+                     <blockquote>支持：Pixiv 作品/集合、Booru 图池（每组 50 张，日期榜支持 <code>limit=1..=100</code>）",
                 );
                 if self.eh_client.is_some() {
-                    usage.push_str("\n• E-Hentai / ExHentai 画廊链接");
+                    usage.push_str("、E-Hentai / ExHentai 画廊");
                 }
-                bot.send_message(chat_id, usage).await?;
+                usage.push_str("</blockquote>");
+                bot.send_message(chat_id, usage)
+                    .parse_mode(ParseMode::Html)
+                    .await?;
             } else {
                 bot.send_message(
                     chat_id,
-                    "❌ 请提供作品 ID、作品链接、画廊链接或一个集合链接，或回复包含链接的消息\n\n\
-                     用法：`/download <链接|作品ID> [out=...] [limit=N]`\n\
-                     • 单图默认原图文件（`out=file`），多图／集合／画廊默认打包 ZIP（`out=zip`）\n\
-                     • 可选 `out=` 组合（逗号分隔）：单图 `file`、`photo`、`zip`、`tg`；多图 `zip`、`file`、`album`、`tg`\n\
-                     • 示例：\n\
-                       `/download 123456789`\n\
-                       `/download 123456789 out=file`\n\
-                       `/download https://e-hentai.org/g/12345/token/ out=zip,tg`\n\
-                       `/download https://www.pixiv.net/users/123456`\n\
-                       `/download https://www.pixiv.net/ranking.php?mode=daily&date=20260101 limit=80`\n\
-                     • 集合每组最多 50 张静态图片，点击按钮续取下一组；回复含链接消息直接使用 `/download`",
+                    "❌ 请提供作品 ID、作品链接、画廊链接或集合链接，或回复含链接消息\n\
+                     示例：<code>/download 123456789 out=file</code>\n\n\
+                     <blockquote>用法：<code>/download &lt;链接|作品ID&gt; [out=...] [limit=N]</code>\n\
+                     • 单图默认 <code>out=file</code>，多图/集合/画廊默认 <code>out=zip</code>\n\
+                     • 可选组合：单图 <code>file,photo,zip,tg</code>；多图 <code>zip,file,album,tg</code>\n\
+                     • 集合每组最多 50 张静态图，Pixiv 日期榜支持 <code>limit=1..=100</code></blockquote>",
                 )
-                .parse_mode(ParseMode::MarkdownV2)
+                .parse_mode(ParseMode::Html)
                 .await?;
             }
             return Ok(());
@@ -444,17 +443,16 @@ impl BotHandler {
                     if requested_outputs.is_some_and(DownloadOutputs::is_telegraph_only) {
                         "Telegraph 下载队列"
                     } else {
-                        "E\\-Hentai 下载队列"
+                        "E-Hentai 下载队列"
                     };
                 bot.send_message(
                     chat_id,
                     format!(
-                        "✅ 已加入 {queue_label}: {}\n_gid: {}_",
-                        markdown::escape(&metadata.title),
-                        gid
+                        "✅ 已加入 <b>{queue_label}</b>：{}\n<code>GID {gid}</code> · 使用 <code>/queue</code> 查看进度",
+                        html::escape(&metadata.title)
                     ),
                 )
-                .parse_mode(ParseMode::MarkdownV2)
+                .parse_mode(ParseMode::Html)
                 .await?;
             }
             Ok(None) => {
@@ -646,13 +644,17 @@ impl BotHandler {
                     .await
                     {
                         Ok(page) => {
-                            let mut text =
-                                format!("📖 {}\n{}", req.telegraph_title, page.first_page_url);
+                            let mut text = format!(
+                                "📖 <b>{}</b>\n{}",
+                                html::escape(req.telegraph_title),
+                                html::escape(&page.first_page_url)
+                            );
                             if let Some(failed) = req.failed_plain {
                                 text.push_str("\n\n");
-                                text.push_str(failed);
+                                text.push_str(&html::escape(failed));
                             }
-                            let mut send_req = bot.send_message(chat_id, text);
+                            let mut send_req =
+                                bot.send_message(chat_id, text).parse_mode(ParseMode::Html);
                             if sent_any {
                                 send_req = send_req.disable_notification(true);
                             }

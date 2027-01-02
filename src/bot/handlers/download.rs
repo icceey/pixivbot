@@ -20,8 +20,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use teloxide::prelude::*;
-use teloxide::types::{ChatAction, MessageEntityKind};
-use teloxide::utils::markdown;
+use teloxide::types::{ChatAction, MessageEntityKind, ParseMode};
+use teloxide::utils::{html, markdown};
 use tempfile::NamedTempFile;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, warn};
@@ -126,7 +126,15 @@ impl BotHandler {
         let (remaining_args, outputs) = match extract_download_outputs(&args) {
             Ok(parsed) => parsed,
             Err(err) => {
-                bot.send_message(chat_id, format!("❌ {err}")).await?;
+                bot.send_message(
+                    chat_id,
+                    format!(
+                        "❌ {}\n示例：<code>/download 123456789 out=file</code>",
+                        html::escape(&err)
+                    ),
+                )
+                .parse_mode(ParseMode::Html)
+                .await?;
                 return Ok(());
             }
         };
@@ -138,8 +146,9 @@ impl BotHandler {
         {
             bot.send_message(
                 chat_id,
-                "❌ Telegraph 未配置，无法使用 out=tg。请配置 telegraph.access_token 后重试。",
+                "❌ Telegraph 未配置，无法使用 <code>out=tg</code>（请先配置 <code>[telegraph]</code>）",
             )
+            .parse_mode(ParseMode::Html)
             .await?;
             return Ok(());
         }

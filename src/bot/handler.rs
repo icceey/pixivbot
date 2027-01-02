@@ -7,12 +7,11 @@ use crate::db::repo::Repo;
 use crate::db::types::{DeliveryPreference, TagFilter, TaskType, UserRole};
 use crate::pixiv::client::PixivClient;
 use crate::utils::caption;
-use booru_client::PopularScale;
 use media_publish::{IpfS3PreviewRewriteConfig, TelegraphPublisher};
 use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::ParseMode;
-use teloxide::utils::markdown;
+use teloxide::utils::html;
 use tracing::{error, info};
 
 pub struct BotHandlerConfig {
@@ -122,45 +121,25 @@ impl BotHandler {
             Command::Sub(args) => self.handle_sub_author(bot, chat_id, user_id, args).await,
             Command::SubRank(args) => self.handle_sub_ranking(bot, chat_id, user_id, args).await,
             Command::SubTag(args) => self.handle_sub_tag(bot, chat_id, user_id, args).await,
-            Command::UnsubTag(args) => self.handle_unsub_tag(bot, chat_id, user_id, args).await,
-            Command::Unsub(args) => self.handle_unsub_author(bot, chat_id, user_id, args).await,
-            Command::UnsubRank(args) => {
-                self.handle_unsub_ranking(bot, chat_id, user_id, args).await
-            }
-            Command::UnsubThis => self.handle_unsub_this(bot, msg, chat_id).await,
+
+            Command::BSub(args) => self.handle_bsub(bot, chat_id, user_id, args).await,
+            Command::BRank(args) => self.handle_brank(bot, chat_id, user_id, args).await,
+            Command::BRand(args) => self.handle_brand(bot, chat_id, user_id, args).await,
+
+            Command::ESub(args) => self.handle_esub(bot, chat_id, user_id, args).await,
+
             Command::List(args) => self.handle_list(bot, chat_id, user_id, args).await,
+            Command::Edit(args) => self.handle_edit(bot, chat_id, user_id, args).await,
+            Command::Unsub(args) => self.handle_unsub(bot, msg, chat_id, user_id, args).await,
+
+            Command::Download(args) => self.handle_download(bot.clone(), msg, chat_id, args).await,
+            Command::Telegraph(args) => self.handle_telegraph(bot, msg, chat_id, args).await,
+            Command::Queue => self.handle_queue(bot, chat_id).await,
 
             Command::Settings => self.handle_settings(bot, chat_id).await,
 
             // Cancel command - handled via dialogue state, no-op here
             Command::Cancel => Ok(()),
-
-            Command::Download(args) => self.handle_download(bot.clone(), msg, chat_id, args).await,
-
-            Command::BSub(args) => self.handle_bsub(bot, chat_id, user_id, args).await,
-            Command::BUnsub(args) => self.handle_bunsub(bot, chat_id, user_id, args).await,
-            Command::BRank(args) => {
-                self.handle_brank(bot, msg.chat.id, user_id, args, None)
-                    .await
-            }
-            Command::BRankDay(args) => {
-                self.handle_brank(bot, msg.chat.id, user_id, args, Some(PopularScale::Day))
-                    .await
-            }
-            Command::BRankWeek(args) => {
-                self.handle_brank(bot, msg.chat.id, user_id, args, Some(PopularScale::Week))
-                    .await
-            }
-            Command::BRankMonth(args) => {
-                self.handle_brank(bot, msg.chat.id, user_id, args, Some(PopularScale::Month))
-                    .await
-            }
-            Command::BRand(args) => self.handle_brand(bot, msg.chat.id, user_id, args).await,
-
-            Command::ESub(args) => self.handle_esub(bot, chat_id, user_id, args).await,
-            Command::EUnsub(args) => self.handle_eunsub(bot, chat_id, user_id, args).await,
-            Command::EStatus {} => self.handle_estatus(bot, chat_id).await,
-            Command::Telegraph(args) => self.handle_telegraph(bot, msg, chat_id, args).await,
 
             // Chat control checks global or current-group privileges at the operation entrypoint.
             Command::EnableChat(args) => self.handle_enable_chat(bot, &msg, args, true).await,
@@ -361,14 +340,15 @@ impl BotHandler {
             )
             .await
         {
-            Ok(_) => {
+            Ok(sub) => {
                 let message = format!(
-                    "✅ 成功订阅作者 *{}* \\(ID: `{}`\\)",
-                    markdown::escape(&author.name),
-                    user_id
+                    "✅ 已订阅画师 <b>{}</b>（<code>{}</code>）· 编号 <code>#{}</code>",
+                    html::escape(&author.name),
+                    user_id,
+                    sub.id
                 );
                 bot.send_message(chat_id, message)
-                    .parse_mode(ParseMode::MarkdownV2)
+                    .parse_mode(ParseMode::Html)
                     .await?;
             }
             Err(e) => {

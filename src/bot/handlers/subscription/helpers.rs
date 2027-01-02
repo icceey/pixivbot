@@ -2,6 +2,7 @@ use crate::bot::BotHandler;
 use crate::db::entities::{subscriptions, tasks};
 use crate::db::types::{DeliveryPreference, SubscriptionFilter, TagFilter, TaskType};
 use anyhow::{Context, Result};
+use teloxide::utils::html;
 use tracing::{error, info};
 
 impl BotHandler {
@@ -74,36 +75,6 @@ impl BotHandler {
         Ok(Some((subscription, task)))
     }
 
-    pub(crate) async fn delete_subscription(
-        &self,
-        chat_id: i64,
-        task_type: TaskType,
-        task_value: &str,
-    ) -> Result<Option<String>> {
-        let task = self
-            .repo
-            .get_task_by_type_value(task_type, task_value)
-            .await
-            .context("Failed to query task")?
-            .ok_or_else(|| anyhow::anyhow!("未找到"))?;
-
-        let subscription = self
-            .repo
-            .get_subscription_by_chat_task(chat_id, task.id)
-            .await
-            .context("Failed to query subscription")?
-            .ok_or_else(|| anyhow::anyhow!("未订阅"))?;
-
-        let Some((_, deleted_task)) = self
-            .delete_subscription_by_id(chat_id, subscription.id)
-            .await?
-        else {
-            anyhow::bail!("未订阅");
-        };
-
-        Ok(deleted_task.author_name)
-    }
-
     pub(super) async fn cleanup_orphaned_task(
         &self,
         task_id: i32,
@@ -130,4 +101,13 @@ impl BotHandler {
             _ => {}
         }
     }
+}
+
+/// Concise HTML error message: 1-line cause + 1 copyable example.
+pub(super) fn html_error_with_example(cause: &str, example: &str) -> String {
+    format!(
+        "❌ {}\n示例：<code>{}</code>",
+        html::escape(cause),
+        html::escape(example)
+    )
 }
