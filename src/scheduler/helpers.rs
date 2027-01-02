@@ -216,32 +216,35 @@ fn pixiv_telegraph_title(illust: &Illust) -> String {
     raw.chars().take(200).collect()
 }
 
-async fn create_pixiv_zip(files: &[(PathBuf, String)]) -> Result<NamedTempFile> {
+pub(crate) async fn create_temp_zip(
+    prefix: &'static str,
+    files: &[(PathBuf, String)],
+) -> Result<NamedTempFile> {
     let files = files.to_vec();
     tokio::task::spawn_blocking(move || {
         let mut archive = tempfile::Builder::new()
-            .prefix("pixivbot_pixiv_")
+            .prefix(prefix)
             .suffix(".zip")
             .tempfile()
-            .context("Failed to create Pixiv ZIP temporary file")?;
+            .context("Failed to create ZIP temporary file")?;
         {
             let mut zip = zip::ZipWriter::new(archive.as_file_mut());
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             for (path, filename) in files {
                 zip.start_file(&filename, options)
-                    .with_context(|| format!("Failed to add {filename} to Pixiv ZIP"))?;
+                    .with_context(|| format!("Failed to add {filename} to ZIP"))?;
                 let mut source = std::fs::File::open(&path)
-                    .with_context(|| format!("Failed to open Pixiv image {filename}"))?;
+                    .with_context(|| format!("Failed to open image {filename}"))?;
                 io::copy(&mut source, &mut zip)
-                    .with_context(|| format!("Failed to write {filename} to Pixiv ZIP"))?;
+                    .with_context(|| format!("Failed to write {filename} to ZIP"))?;
             }
-            zip.finish().context("Failed to finalize Pixiv ZIP")?;
+            zip.finish().context("Failed to finalize ZIP")?;
         }
         Ok::<_, anyhow::Error>(archive)
     })
     .await
-    .context("Pixiv ZIP task panicked")?
+    .context("ZIP task panicked")?
 }
 
 /// Deliver a multi-page static Pixiv illustration across any non-empty combination
@@ -323,17 +326,15 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
         Vec::new()
     };
 
-    // Prepare Telegraph page and local ZIP before sending any Telegram messages
-    // so a retryable upload/archive error does not duplicate earlier surfaces.
-    let mut telegraph_page = if let Some(publisher) = telegraph_publisher {
-        let title = pixiv_telegraph_title(req.illust);
-        match publish_images_to_telegraph(publisher, req.rewrite_config, &title, &downloaded_files)
-            .await
-        {
-            Ok(page) => Some(page),
+    // Prepare local ZIP before Telegraph upload so a local ZIP error never leaks
+    // an external Telegraph page, and prepare both before sending any Telegram
+    // messages so retryable prep errors do not duplicate earlier surfaces.
+    let archive = if req.modes.contains(&MultiDelivery::Zip) {
+        match create_temp_zip("pixivbot_pixiv_", &downloaded_files).await {
+            Ok(archive) => Some(archive),
             Err(e) => {
                 warn!(
-                    "Failed to publish Pixiv illust {} to Telegraph for chat {}: {:#}",
+                    "Failed to create ZIP for Pixiv illust {} in chat {}: {:#}",
                     req.illust.id, req.chat_id, e
                 );
                 return MultiDeliveryOutcome {
@@ -346,14 +347,25 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
         None
     };
 
-    let archive = if req.modes.contains(&MultiDelivery::Zip) {
-        match create_pixiv_zip(&downloaded_files).await {
-            Ok(archive) => Some(archive),
+    let mut telegraph_page = if let Some(publisher) = telegraph_publisher {
+        let title = pixiv_telegraph_title(req.illust);
+        match publish_images_to_telegraph(publisher, req.rewrite_config, &title, &downloaded_files)
+            .await
+        {
+            Ok(page) => Some(page),
             Err(e) => {
                 warn!(
-                    "Failed to create ZIP for Pixiv illust {} in chat {}: {:#}",
+                    "Failed to publish Pixiv illust {} to Telegraph for chat {}: {:#}",
                     req.illust.id, req.chat_id, e
                 );
+                if let Some(archive) = archive {
+                    if let Err(close_err) = archive.close() {
+                        warn!(
+                            "Failed to remove temporary ZIP for Pixiv illust {}: {:#}",
+                            req.illust.id, close_err
+                        );
+                    }
+                }
                 return MultiDeliveryOutcome {
                     complete: false,
                     first_message_id: None,
@@ -372,6 +384,7 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
         match surface {
             MultiDelivery::Album => {
                 let preview_urls = req.illust.get_all_image_urls_with_size(req.preview_size);
+                let silent = first_message_id.is_some();
                 let result = notifier
                     .notify_with_images(
                         req.chat_id,
@@ -380,10 +393,14 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
                         req.has_spoiler,
                         req.download_config,
                         None,
+                        silent,
                     )
                     .await;
                 if first_message_id.is_none() {
                     first_message_id = result.first_message_id;
+                }
+                if !result.succeeded_indices.is_empty() {
+                    sent_any = true;
                 }
                 if !result.is_complete_success() {
                     warn!(
@@ -394,9 +411,8 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
                         preview_urls.len()
                     );
                     all_succeeded = false;
-                    break;
+                    continue;
                 }
-                sent_any = true;
             }
             MultiDelivery::File => {
                 let mut file_failed = false;
@@ -411,6 +427,7 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
                             if first_message_id.is_none() {
                                 first_message_id = Some(msg_id);
                             }
+                            sent_any = true;
                         }
                         Err(e) => {
                             warn!(
@@ -429,9 +446,8 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
                 }
                 if file_failed {
                     all_succeeded = false;
-                    break;
+                    continue;
                 }
-                sent_any = true;
             }
             MultiDelivery::Zip => {
                 let archive = archive
@@ -461,7 +477,7 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
                             req.illust.id, req.chat_id, e
                         );
                         all_succeeded = false;
-                        break;
+                        continue;
                     }
                 }
             }
@@ -490,7 +506,7 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
                             req.illust.id, req.chat_id, e
                         );
                         all_succeeded = false;
-                        break;
+                        continue;
                     }
                 }
             }
@@ -506,8 +522,15 @@ pub(crate) async fn deliver_pixiv_multi_static_images(
         }
     }
 
+    if sent_any && !all_succeeded {
+        warn!(
+            "Pixiv illust {} for chat {} had partial surface failures after sending at least one surface; marking done to avoid duplicating sent surfaces",
+            req.illust.id, req.chat_id
+        );
+    }
+
     MultiDeliveryOutcome {
-        complete: all_succeeded && sent_any,
+        complete: sent_any,
         first_message_id,
     }
 }
@@ -556,6 +579,7 @@ pub(crate) async fn deliver_single_static_image(
                             has_spoiler,
                             download_config,
                             None,
+                            silent,
                         )
                         .await;
                     if result.is_complete_success() {
@@ -743,14 +767,6 @@ pub async fn process_illust_push(
         )
         .await;
         if !outcome.complete {
-            save_first_message_record(
-                repo,
-                chat_id,
-                subscription.id,
-                outcome.first_message_id,
-                Some(illust.id as i64),
-            )
-            .await;
             return Ok(PushResult::Failure {
                 illust_id: illust.id,
             });
@@ -799,6 +815,7 @@ pub async fn process_illust_push(
                     batch_start / caption::MAX_PER_GROUP + 1,
                     total_pages.div_ceil(caption::MAX_PER_GROUP),
                 )),
+                false,
             )
             .await;
         if !result.succeeded_indices.is_empty() {

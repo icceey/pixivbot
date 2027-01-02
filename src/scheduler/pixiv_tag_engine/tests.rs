@@ -66,6 +66,7 @@ async fn subscribe(repo: &Repo) -> (tasks::Model, subscriptions::Model, chats::M
                 min_views: None,
                 min_bookmarks: Some(300),
                 min_bookmark_rate: None,
+                min_bookmark_rate_strict: false,
                 max_pages: None,
             })),
             DeliveryPreference::default(),
@@ -161,6 +162,7 @@ async fn filtered_deliveries_can_qualify_again_after_candidate_refresh() {
             )),
         ),
         30,
+        3,
         &PixivConfig::default(),
         None,
         None,
@@ -192,6 +194,7 @@ async fn filtered_deliveries_can_qualify_again_after_candidate_refresh() {
                 min_views: Some(3000),
                 min_bookmarks: None,
                 min_bookmark_rate: Some(0.15),
+                min_bookmark_rate_strict: false,
                 max_pages: None,
             })),
             DeliveryPreference::default(),
@@ -238,6 +241,7 @@ async fn scan_timing_catches_up_with_the_advancing_window() {
         PixivClient::new("unused".to_string()).unwrap(),
         notifier,
         30,
+        3,
         &PixivConfig {
             tag_window_days: 1,
             tag_scan_target_hours: 24,
@@ -455,6 +459,7 @@ async fn failed_download_and_interrupted_send_resume_after_reopen() {
         pixiv.clone(),
         notifier.clone(),
         30,
+        3,
         &config,
         None,
         None,
@@ -517,7 +522,7 @@ async fn failed_download_and_interrupted_send_resume_after_reopen() {
     repo.db().clone().close().await.unwrap();
     drop(repo);
     let repo = Arc::new(open_repo(&url).await);
-    let engine = PixivTagEngine::new(repo.clone(), pixiv, notifier, 30, &config, None, None);
+    let engine = PixivTagEngine::new(repo.clone(), pixiv, notifier, 30, 3, &config, None, None);
     engine.tick(None).await.unwrap();
     assert!(
         repo.pixiv_push_progress(chat.id, illust.id)
@@ -1112,7 +1117,7 @@ async fn multi_zip_and_telegraph_sends_both_and_enqueues_rewrite_only_after_send
             "ok": true,
             "result": {"url": "https://telegra.ph/Pixiv-Multi-01-02"}
         })))
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
 
@@ -1128,10 +1133,21 @@ async fn multi_zip_and_telegraph_sends_both_and_enqueues_rewrite_only_after_send
     };
     Mock::given(path("/botfake_token/SendDocument"))
         .respond_with(ResponseTemplate::new(200).set_body_json(msg_json(201)))
+        .with_priority(1)
+        .up_to_n_times(2)
         .expect(2)
         .mount(&server)
         .await;
-    // First SendMessage fails: rewrite must NOT be enqueued and push must NOT mark done.
+    Mock::given(path("/botfake_token/SendDocument"))
+        .respond_with(ResponseTemplate::new(413).set_body_json(serde_json::json!({
+            "ok": false,
+            "error_code": 413,
+            "description": "Request Entity Too Large"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // First SendMessage fails: rewrite must NOT be enqueued, and push marks done without replay.
     Mock::given(path("/botfake_token/SendMessage"))
         .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
             "ok": false,
@@ -1145,7 +1161,7 @@ async fn multi_zip_and_telegraph_sends_both_and_enqueues_rewrite_only_after_send
         .await;
     Mock::given(path("/botfake_token/SendMessage"))
         .respond_with(ResponseTemplate::new(200).set_body_json(msg_json(202)))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -1198,48 +1214,63 @@ async fn multi_zip_and_telegraph_sends_both_and_enqueues_rewrite_only_after_send
         telegraph: Some(&publisher),
         rewrite_config: Some(&rewrite_config),
     };
-    let illust = multi_page_illustration_with_originals(77, "My/Art:77", &server.uri(), 2);
 
-    // Attempt 1: ZIP succeeds, Telegraph SendMessage fails -> must return Failure, not done, 0 rewrites.
+    // Illust 77: ZIP succeeds, Telegraph SendMessage fails -> marks done (no duplicate ZIP/page on retry)
+    // and enqueues 0 rewrites.
+    let illust_77 = multi_page_illustration_with_originals(77, "My/Art:77", &server.uri(), 2);
     let first = process_illust_push(
         &repo,
         &notifier,
         &pixiv,
         &chat,
-        &illust,
+        &illust_77,
         &sub,
         &delivery_ctx,
     )
     .await
     .unwrap();
-    assert!(matches!(first, PushResult::Failure { illust_id: 77 }));
-    assert!(!repo.pixiv_push_progress(chat.id, 77).await.unwrap().done);
-    assert!(telegraph_rewrites::Entity::find()
-        .all(repo.db())
-        .await
-        .unwrap()
-        .is_empty());
-
-    // Attempt 2: both surfaces succeed -> done=true, first_message_id saved, 1 rewrite row enqueued.
-    let before_send = Utc::now().timestamp();
-    let second = process_illust_push(
-        &repo,
-        &notifier,
-        &pixiv,
-        &chat,
-        &illust,
-        &sub,
-        &delivery_ctx,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(second, PushResult::Success { illust_id: 77 }));
+    assert!(matches!(first, PushResult::Success { illust_id: 77 }));
     assert!(repo.pixiv_push_progress(chat.id, 77).await.unwrap().done);
     assert!(repo
         .get_message_with_subscription(chat.id, 201)
         .await
         .unwrap()
         .is_some());
+    assert!(telegraph_rewrites::Entity::find()
+        .all(repo.db())
+        .await
+        .unwrap()
+        .is_empty());
+    // Re-running must be a no-op (no duplicate SendDocument or /createPage).
+    let replay = process_illust_push(
+        &repo,
+        &notifier,
+        &pixiv,
+        &chat,
+        &illust_77,
+        &sub,
+        &delivery_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(replay, PushResult::Success { illust_id: 77 }));
+
+    // Illust 78: both surfaces succeed -> done=true, silent Telegraph link, 1 rewrite row enqueued.
+    let illust_78 = multi_page_illustration_with_originals(78, "My/Art:78", &server.uri(), 2);
+    let before_send = Utc::now().timestamp();
+    let second = process_illust_push(
+        &repo,
+        &notifier,
+        &pixiv,
+        &chat,
+        &illust_78,
+        &sub,
+        &delivery_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(second, PushResult::Success { illust_id: 78 }));
+    assert!(repo.pixiv_push_progress(chat.id, 78).await.unwrap().done);
 
     let rewrites = telegraph_rewrites::Entity::find()
         .all(repo.db())
@@ -1252,6 +1283,35 @@ async fn multi_zip_and_telegraph_sends_both_and_enqueues_rewrite_only_after_send
     assert_eq!(payload.public_gateway_url, "https://ipfs.io/ipfs");
     assert_eq!(payload.pages.len(), 1);
 
+    // Illust 79: ZIP fails with 413 -> continues to deliver prepared Telegraph surface and enqueues rewrite.
+    let illust_79 = multi_page_illustration_with_originals(79, "Big/Art:79", &server.uri(), 2);
+    let third = process_illust_push(
+        &repo,
+        &notifier,
+        &pixiv,
+        &chat,
+        &illust_79,
+        &sub,
+        &delivery_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(third, PushResult::Success { illust_id: 79 }));
+    assert!(repo.pixiv_push_progress(chat.id, 79).await.unwrap().done);
+    assert!(repo
+        .get_message_with_subscription(chat.id, 202)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        telegraph_rewrites::Entity::find()
+            .all(repo.db())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
     let requests = server.received_requests().await.unwrap();
     let telegram_paths: Vec<&str> = requests
         .iter()
@@ -1261,6 +1321,8 @@ async fn multi_zip_and_telegraph_sends_both_and_enqueues_rewrite_only_after_send
     assert_eq!(
         telegram_paths,
         vec![
+            "/botfake_token/SendDocument",
+            "/botfake_token/SendMessage",
             "/botfake_token/SendDocument",
             "/botfake_token/SendMessage",
             "/botfake_token/SendDocument",
@@ -1287,19 +1349,100 @@ async fn multi_zip_and_telegraph_sends_both_and_enqueues_rewrite_only_after_send
         assert_eq!(content, expected);
     }
 
-    // Inspect Telegraph SendMessage payload.
-    let msg_req = requests
+    // Inspect Telegraph SendMessage payloads: silent on illust 78 (2nd surface), audible on illust 79 (1st delivered).
+    let msg_reqs: Vec<_> = requests
         .iter()
-        .rev()
-        .find(|r| r.url.path() == "/botfake_token/SendMessage")
-        .unwrap();
-    let msg_body: serde_json::Value = serde_json::from_slice(&msg_req.body).unwrap();
-    assert!(msg_body["text"]
+        .filter(|r| r.url.path() == "/botfake_token/SendMessage")
+        .collect();
+    let msg_78: serde_json::Value = serde_json::from_slice(&msg_reqs[1].body).unwrap();
+    assert!(msg_78["text"]
         .as_str()
         .unwrap()
         .contains("https://telegra.ph/Pixiv-Multi-01-02"));
-    assert_eq!(msg_body["disable_notification"], serde_json::json!(true));
+    assert_eq!(msg_78["disable_notification"], serde_json::json!(true));
+    let msg_79: serde_json::Value = serde_json::from_slice(&msg_reqs[2].body).unwrap();
+    assert_ne!(msg_79["disable_notification"], serde_json::json!(true));
 
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn tag_delivery_stops_retrying_after_max_retry_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/image/0.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"img".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/botfake_token/SendChatAction"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": true
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/botfake_token/SendPhoto"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+            "ok": false,
+            "error_code": 500,
+            "description": "permanent failure"
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let repo = Arc::new(open_repo("sqlite::memory:").await);
+    let (_task, sub, chat) = subscribe(&repo).await;
+    let notifier = Notifier::new(
+        Bot::new("fake_token")
+            .set_api_url(url::Url::parse(&server.uri()).unwrap())
+            .throttle(Limits::default()),
+        Arc::new(Downloader::new(
+            reqwest::Client::new(),
+            FileCacheManager::new(dir.path().join("cache"), 7),
+        )),
+    );
+    let engine = PixivTagEngine::new(
+        repo.clone(),
+        PixivClient::new("unused".to_string()).unwrap(),
+        notifier,
+        30,
+        1,
+        &PixivConfig::default(),
+        None,
+        None,
+    );
+    let now = Utc::now().timestamp();
+    let illust = illustration(99, &server.uri(), 1);
+    repo.enqueue_pixiv_tag_delivery(sub.id, &illust, now)
+        .await
+        .unwrap();
+
+    // Attempt 1 (initial): fails -> scheduled for retry 1/1.
+    let d1 = repo
+        .pixiv_tag_deliveries_due(sub.id, now)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    engine.send_delivery(&sub, &chat, d1).await.unwrap();
+    let d2 = repo
+        .pixiv_tag_deliveries_due(sub.id, now + 86_400)
+        .await
+        .unwrap()
+        .pop()
+        .expect("retry 1/1 should still be queued");
+    assert_eq!(d2.attempts, 1);
+
+    // Attempt 2 (retry 1/1): fails -> exhausted, marked done.
+    engine.send_delivery(&sub, &chat, d2).await.unwrap();
+    assert!(repo
+        .pixiv_tag_deliveries_due(sub.id, now + 86_400)
+        .await
+        .unwrap()
+        .is_empty());
     server.verify().await;
 }
 

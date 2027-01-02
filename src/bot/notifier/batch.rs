@@ -9,6 +9,7 @@ use tracing::{error, info, warn};
 
 impl Notifier {
     /// 核心逻辑：下载 -> 分批 -> 发送
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn process_batch_send(
         &self,
         chat_id: ChatId,
@@ -17,6 +18,7 @@ impl Notifier {
         has_spoiler: bool,
         download_config: &DownloadButtonConfig,
         continuation_numbering: Option<ContinuationNumbering>,
+        silent_first_batch: bool,
     ) -> BatchSendResult {
         let total = image_urls.len();
         if total == 0 {
@@ -48,7 +50,7 @@ impl Notifier {
             has_spoiler,
             download_config,
             continuation_numbering,
-            false,
+            silent_first_batch,
         )
         .await
     }

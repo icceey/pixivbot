@@ -13,6 +13,7 @@ mod types;
 mod unsub;
 
 pub use list::{parse_list_callback_data, LIST_CALLBACK_PREFIX};
+pub(super) use params::looks_like_option_token;
 pub use types::{ListFilter, ListPaginationAction};
 
 pub(super) use types::{BatchResult, PAGE_SIZE};
@@ -167,6 +168,7 @@ mod tests {
                     min_views: Some(3000),
                     min_bookmarks: None,
                     min_bookmark_rate: Some(0.15),
+                    min_bookmark_rate_strict: false,
                     max_pages: Some(10),
                 })),
                 DeliveryPreference::default(),
@@ -492,6 +494,7 @@ mod tests {
                     min_views: Some(3000),
                     min_bookmarks: Some(500),
                     min_bookmark_rate: Some(0.15),
+                    min_bookmark_rate_strict: false,
                     max_pages: Some(10),
                 })),
                 DeliveryPreference {
@@ -605,13 +608,13 @@ mod tests {
             Some(3000)
         );
 
-        // 2. PixivTag incremental update & clear (`b=-`, `p=-`, `tags=-`, `size=-`), preserving `v` & `r`.
+        // 2. PixivTag incremental update & clear (`b=-`, `p=-`, `tags=-`, `size=-`, strict `r>0.15`), preserving `v`.
         handler
             .handle_edit(
                 bot.clone(),
                 ChatId(-100),
                 None,
-                format!("#{} b=- p=- tags=- size=-", ptag_sub.id),
+                format!("#{} b=- p=- tags=- size=- r>0.15", ptag_sub.id),
             )
             .await
             .unwrap();
@@ -626,9 +629,15 @@ mod tests {
                 min_views: Some(3000),
                 min_bookmarks: None,
                 min_bookmark_rate: Some(0.15),
+                min_bookmark_rate_strict: true,
                 max_pages: None,
             })
         );
+        assert!(updated_ptag
+            .pixiv_tag_filter()
+            .unwrap()
+            .format_for_display()
+            .contains("收藏率>15%"));
         assert!(updated_ptag.filter_tags.is_empty());
         assert_eq!(updated_ptag.delivery.image_size, None);
         assert_eq!(

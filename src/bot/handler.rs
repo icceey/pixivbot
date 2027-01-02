@@ -286,6 +286,7 @@ impl BotHandler {
                 has_spoiler,
                 &download_config,
                 None,
+                false,
             )
             .await;
 

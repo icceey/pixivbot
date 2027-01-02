@@ -68,12 +68,27 @@ impl BotHandler {
     }
 }
 
+fn strip_limit_value(token: &str) -> Option<&str> {
+    let (key, value) = token.split_once('=')?;
+    key.eq_ignore_ascii_case("limit").then_some(value)
+}
+
 fn parse_collection_command(
     msg: &Message,
     args: &str,
     registry: &BooruSiteRegistry,
 ) -> Option<ParsedSource> {
-    if !args.trim().is_empty() {
+    let mut explicit_limit_tokens = Vec::new();
+    let mut has_non_limit_arg = false;
+    for token in args.split_whitespace() {
+        if strip_limit_value(token).is_some() {
+            explicit_limit_tokens.push(token);
+        } else {
+            has_non_limit_arg = true;
+        }
+    }
+
+    if has_non_limit_arg {
         return parse_collection_input(args, HashSet::new(), false, true, registry);
     }
 
@@ -81,13 +96,17 @@ fn parse_collection_command(
     let content = ReplyContent::from_reply(msg)?;
     let urls = content.entity_urls.into_iter().collect();
     let bot_reply = reply.from.as_ref().is_some_and(|user| user.is_bot);
-    parse_collection_input(
+    let parsed = parse_collection_input(
         &content.text_without_links,
         urls,
         bot_reply,
         false,
         registry,
-    )
+    )?;
+    if explicit_limit_tokens.is_empty() {
+        return Some(parsed);
+    }
+    Some(parsed.and_then(|source| apply_options(source, explicit_limit_tokens.into_iter(), true)))
 }
 
 fn parse_collection_input(
@@ -148,7 +167,7 @@ fn apply_options<'a>(
 ) -> ParsedSource {
     let mut has_limit = false;
     for token in tokens {
-        if let Some(value) = token.strip_prefix("limit=") {
+        if let Some(value) = strip_limit_value(token) {
             let CollectionSource::Pixiv(PixivGallery::Ranking { limit, .. }) = &mut source else {
                 return Err("limit=N 只适用于 Pixiv 日期榜单。");
             };
@@ -486,6 +505,19 @@ mod tests {
         }
         assert!(matches!(
             parse(&format!("{ranking} limit=101")),
+            Some(Err(_))
+        ));
+        let reply_ranking = command_reply(json!({"text": ranking}), false);
+        assert!(matches!(
+            parse_collection_command(&reply_ranking, "LIMIT=25", &registry),
+            Some(Ok(CollectionSource::Pixiv(PixivGallery::Ranking {
+                limit: 25,
+                ..
+            })))
+        ));
+        let reply_author = command_reply(json!({"text": "https://www.pixiv.net/users/123"}), false);
+        assert!(matches!(
+            parse_collection_command(&reply_author, "limit=25", &registry),
             Some(Err(_))
         ));
     }

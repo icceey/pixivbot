@@ -99,6 +99,7 @@ PixivBot v1.0 将「**去哪拉内容**」「**筛掉什么内容**」「**怎�
 - 可用 `<mode>`：
   - 常规：`day`、`week`、`month`、`day_male`、`day_female`、`week_original`、`week_rookie`、`day_manga`
   - R-18：`day_r18`、`week_r18`、`week_r18g`、`day_male_r18`、`day_female_r18`
+- 默认 `multi=album` 下，榜单中的多页作品仅推送第 1 页封面预览以避免刷屏；如需按多页规则展开全部页面，可显式设置其他 `multi=`（如 `multi=zip`、`multi=tg`、`multi=album,tg`）。
 - 示例：
   ```text
   /subrank day -AI生成 multi=album
@@ -218,7 +219,7 @@ Booru 通用过滤参数：
 ```text
 /edit [ch=...] #<id> <参数...>
 ```
-- **仅更新传入的字段**，未传入的过滤条件与投递设置保持原样；若过滤变化导致底层轮询任务键改变，自动重绑任务并保留既有游标进度。
+- **仅更新传入的字段**，未传入的过滤条件与投递设置保持原样；但传入任意 `+tag` / `-tag` 会**整体替换**该订阅的标签过滤列表（如需清空请用 `tags=-`）。若过滤变化导致底层轮询任务键改变，自动重绑任务并保留既有游标进度。
 - **清除与恢复默认**：
   - 清除过滤条件：`v=-`、`b=-`、`r=-`、`p=-`（EH 同时清上下限，或 `p>=-` / `p<=-` 单独清）、`s=-`、`f=-`、`tags=-`、`cat=-`
   - 恢复投递为全局默认：`single=-`、`multi=-`、`size=-`
@@ -252,7 +253,7 @@ Booru 通用过滤参数：
   - 最终产出为 **1 张静态图** → 默认 `out=file`（发送无损原图文件）
   - 最终产出为 **≥ 2 张静态图**（多页作品、多个作品、集合、E-Hentai 画廊）→ 默认 `out=zip`（打包 ZIP）
 - **通过 `out=` 按需覆盖投递方式**（支持任意组合，逗号分隔）：
-  - 单图可用：`file`、`photo`、`zip`（如 `out=photo,file`）
+  - 单图可用：`file`、`photo`、`zip`、`tg`（如 `out=photo,file`、`out=tg`）
   - 多图/集合/画廊可用：`zip`、`file`（逐张原图）、`album`（10 张/批相册）、`tg`（Telegraph 阅读页），例如 `out=file`、`out=zip,tg`、`out=album`
 - **支持的链接类型**：
   1. **单作品 / 单帖**（支持一次空格分隔多个）：Pixiv 作品链接 / 纯数字 ID、已配置 Booru 帖子链接。

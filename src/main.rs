@@ -567,6 +567,7 @@ fn spawn_pixiv_and_booru_engines(
             pixiv_client.clone(),
             notifier.clone(),
             scheduler_config.tick_interval_sec,
+            scheduler_config.max_retry_count,
             pixiv_config,
             telegraph.publisher.clone(),
             telegraph.rewrite_config.clone(),

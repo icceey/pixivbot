@@ -49,6 +49,12 @@ jobs:
       major_tag: ${{ steps.validate_version.outputs.major_tag }}
       minor_tag: ${{ steps.validate_version.outputs.minor_tag }}
     steps:
+      - name: Validate branch for stable release
+        if: ${{ inputs.channel == 'stable' && github.event_name != 'release' && github.ref_name != 'master' }}
+        run: |
+          echo "::error::Stable releases are only allowed from the master branch or a GitHub release event. Current event: ${{ github.event_name }}, ref: ${{ github.ref_name }}"
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@v7
 
@@ -193,12 +199,6 @@ jobs:
       packages: write
     
     steps:
-      - name: Validate branch for stable release
-        if: ${{ inputs.channel == 'stable' && github.ref_name != 'master' }}
-        run: |
-          echo "::error::Stable releases are only allowed from the master branch. Current branch: ${{ github.ref_name }}"
-          exit 1
-
       - name: Download digests
         uses: actions/download-artifact@v8
         with:

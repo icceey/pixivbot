@@ -62,8 +62,8 @@ pub(super) fn split_key_op_val(token: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Heuristic for recognizing mistyped `key=val` / `key>=val` options in commands
-/// that also accept free-form positional words (e.g. `/subtag`, `/bsub`).
-pub(super) fn looks_like_option_token(token: &str) -> bool {
+/// that also accept free-form positional words (e.g. `/subtag`, `/bsub`, `/download`).
+pub(in crate::bot::handlers) fn looks_like_option_token(token: &str) -> bool {
     split_key_op_val(token)
         .is_some_and(|(key, _, _)| key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
@@ -314,7 +314,7 @@ impl TagFilterPatch {
 pub(super) struct PixivTagFilterPatch {
     pub min_views: Option<PatchValue<i64>>,
     pub min_bookmarks: Option<PatchValue<i64>>,
-    pub min_bookmark_rate: Option<PatchValue<f64>>,
+    pub min_bookmark_rate: Option<PatchValue<(f64, bool)>>,
     pub max_pages: Option<PatchValue<i64>>,
 }
 
@@ -381,7 +381,7 @@ impl PixivTagFilterPatch {
                     {
                         return Err("收藏率须为 0 到 1 之间的小数，例如 r=0.15".to_string());
                     }
-                    self.min_bookmark_rate = Some(PatchValue::Set(rate));
+                    self.min_bookmark_rate = Some(PatchValue::Set((rate, op == ">")));
                 }
                 Ok(true)
             }
@@ -440,10 +440,16 @@ impl PixivTagFilterPatch {
             };
         }
         if let Some(ref r) = self.min_bookmark_rate {
-            filter.min_bookmark_rate = match r {
-                PatchValue::Set(n) => Some(*n),
-                PatchValue::Clear => None,
-            };
+            match r {
+                PatchValue::Set((rate, strict)) => {
+                    filter.min_bookmark_rate = Some(*rate);
+                    filter.min_bookmark_rate_strict = *strict;
+                }
+                PatchValue::Clear => {
+                    filter.min_bookmark_rate = None;
+                    filter.min_bookmark_rate_strict = false;
+                }
+            }
         }
         if let Some(ref p) = self.max_pages {
             filter.max_pages = match p {

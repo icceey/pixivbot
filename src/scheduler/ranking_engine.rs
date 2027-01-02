@@ -479,7 +479,10 @@ impl RankingEngine {
                         None
                     }
                 }
-            } else if illust.is_multi_page() && illust.meta_pages.len() >= 2 {
+            } else if illust.is_multi_page()
+                && illust.meta_pages.len() >= 2
+                && multi_modes != [MultiDelivery::Album]
+            {
                 let outcome = deliver_pixiv_multi_static_images(
                     &self.repo,
                     &self.notifier,
@@ -499,14 +502,6 @@ impl RankingEngine {
                 if outcome.complete {
                     outcome.first_message_id
                 } else {
-                    save_first_message_record(
-                        &self.repo,
-                        chat_id,
-                        subscription.id,
-                        outcome.first_message_id,
-                        Some(illust.id as i64),
-                    )
-                    .await;
                     None
                 }
             } else {

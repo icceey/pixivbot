@@ -9,6 +9,8 @@ pub struct PixivTagFilter {
     pub min_views: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_bookmark_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub min_bookmark_rate_strict: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_pages: Option<i64>,
 }
@@ -21,10 +23,11 @@ impl PixivTagFilter {
         if self.min_bookmarks.is_some_and(|b| b <= 0) {
             return Err("收藏阈值须为正整数");
         }
-        if self
-            .min_bookmark_rate
-            .is_some_and(|r| !r.is_finite() || !(0.0..=1.0).contains(&r))
-        {
+        if self.min_bookmark_rate.is_some_and(|r| {
+            !r.is_finite()
+                || !(0.0..=1.0).contains(&r)
+                || (self.min_bookmark_rate_strict && r >= 1.0)
+        }) {
             return Err("收藏率须为 0 到 1 之间的小数");
         }
         if self.min_views.is_none() && self.min_bookmarks.is_none() {
@@ -43,8 +46,15 @@ impl PixivTagFilter {
                 .min_bookmarks
                 .is_none_or(|min| min <= 0 || illust.total_bookmarks >= min as u64)
             && self.min_bookmark_rate.is_none_or(|min| {
-                illust.total_view > 0
-                    && illust.total_bookmarks as f64 / illust.total_view as f64 >= min
+                if illust.total_view == 0 {
+                    return false;
+                }
+                let rate = illust.total_bookmarks as f64 / illust.total_view as f64;
+                if self.min_bookmark_rate_strict {
+                    rate > min
+                } else {
+                    rate >= min
+                }
             })
             && self
                 .max_pages
@@ -60,7 +70,12 @@ impl PixivTagFilter {
             parts.push(format!("收藏≥{min}"));
         }
         if let Some(rate) = self.min_bookmark_rate {
-            parts.push(format!("收藏率≥{}%", format_percent(rate)));
+            let operator = if self.min_bookmark_rate_strict {
+                ">"
+            } else {
+                "≥"
+            };
+            parts.push(format!("收藏率{operator}{}%", format_percent(rate)));
         }
         if let Some(limit) = self.max_pages {
             parts.push(format!("页数≤{limit}"));

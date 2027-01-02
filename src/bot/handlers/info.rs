@@ -147,7 +147,7 @@ impl BotHandler {
         text.push_str(&format!(
             "\n<blockquote expandable><b>▎统一管理与投递参数</b>\n\
              • <code>/list [ch=...] [pixiv|booru|eh|&lt;站点&gt;]</code> 查看并筛选订阅\n\
-             • <code>/edit [ch=...] #&lt;id&gt; &lt;参数...&gt;</code> 增量修改；用 <code>-</code> 清除条件或恢复默认（如 <code>r=-</code>、<code>p=-</code>、<code>tags=-</code>、<code>multi=-</code>）\n\
+             • <code>/edit [ch=...] #&lt;id&gt; &lt;参数...&gt;</code> 增量修改（传入 <code>+tag</code>/<code>-tag</code> 会整体替换标签过滤）；用 <code>-</code> 清除条件或恢复默认（如 <code>r=-</code>、<code>p=-</code>、<code>tags=-</code>、<code>multi=-</code>）\n\
              • <code>/unsub [ch=...] #&lt;id&gt; [#&lt;id2&gt;...]</code> 按编号批量退订，或不带参数回复推送消息退订\n\
              • <code>ch=@channel</code> / <code>ch=-100...</code> 远程管理频道订阅\n\
              • <code>single=photo,file</code>（单图） · <code>multi={multi_values}</code>（多图，Booru 不支持）{size_line}\n\

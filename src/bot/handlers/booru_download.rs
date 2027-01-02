@@ -220,7 +220,7 @@ fn build_booru_caption(titles: &[String], failed: &[String]) -> String {
     if !failed.is_empty() {
         s.push_str("\n⚠️ *部分文件下载失败*\n");
         for f in failed {
-            s.push_str(&format!("• `{}`\n", markdown::escape(f)));
+            s.push_str(&format!("• {}\n", markdown::code_inline(f)));
         }
     }
     s

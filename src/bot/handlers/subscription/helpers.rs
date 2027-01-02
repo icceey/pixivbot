@@ -81,24 +81,17 @@ impl BotHandler {
         task_type: TaskType,
         task_value: &str,
     ) {
-        match self.repo.count_subscriptions_for_task(task_id).await {
-            Ok(0) => {
-                if let Err(e) = self.repo.delete_task(task_id).await {
-                    error!("Failed to delete task {}: {:#}", task_id, e);
-                } else {
-                    info!(
-                        "Deleted task {} ({} {}) - no more subscriptions",
-                        task_id, task_type, task_value
-                    );
-                }
-            }
-            Err(e) => {
-                error!(
-                    "Failed to count subscriptions for task {}: {:#}",
-                    task_id, e
+        match self.repo.delete_task_if_orphaned(task_id).await {
+            Ok(true) => {
+                info!(
+                    "Deleted task {} ({} {}) - no more subscriptions",
+                    task_id, task_type, task_value
                 );
             }
-            _ => {}
+            Ok(false) => {}
+            Err(e) => {
+                error!("Failed to delete orphaned task {}: {:#}", task_id, e);
+            }
         }
     }
 }

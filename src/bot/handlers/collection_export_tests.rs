@@ -1963,6 +1963,74 @@ async fn telegraph_routes_pixiv_artwork_url_id_and_reply_and_skips_rewrite_on_se
         assert_eq!(body["text"].as_str(), Some("Pixiv 功能未启用"));
     }
 
+    // 1b. Non-collection `/download` & `/telegraph` reject unknown option tokens (with v1.0 hint
+    //     for `telegraph=`) without rejecting URL query strings or reply text containing `k=v`.
+    no_pixiv_handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            "https://e-hentai.org/g/12345/abcdef1234/ telegraph=on".to_string(),
+        )
+        .await
+        .unwrap();
+    let tg_hint: Value = serde_json::from_slice(&notices_rx.try_recv().unwrap().body).unwrap();
+    assert!(tg_hint["text"].as_str().unwrap().contains("out=tg"));
+
+    no_pixiv_handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            "123456 ot=file".to_string(),
+        )
+        .await
+        .unwrap();
+    let bad_opt: Value = serde_json::from_slice(&notices_rx.try_recv().unwrap().body).unwrap();
+    assert!(bad_opt["text"].as_str().unwrap().contains("ot=file"));
+
+    no_pixiv_handler
+        .handle_telegraph(
+            bot.clone(),
+            test_chat_message(chat_id, "/telegraph"),
+            chat_id,
+            "123456 limit=10".to_string(),
+        )
+        .await
+        .unwrap();
+    let bad_limit: Value = serde_json::from_slice(&notices_rx.try_recv().unwrap().body).unwrap();
+    assert!(bad_limit["text"].as_str().unwrap().contains("limit=N"));
+
+    let reply_with_kv: Message = serde_json::from_value(json!({
+        "message_id": 12,
+        "date": 1700000001,
+        "from": {"id": 42, "is_bot": false, "first_name": "Member"},
+        "chat": {"id": chat_id.0, "type": "private", "first_name": "Member"},
+        "text": "/download",
+        "reply_to_message": {
+            "message_id": 10,
+            "date": 1700000000,
+            "from": {"id": 42, "is_bot": false, "first_name": "Member"},
+            "chat": {"id": chat_id.0, "type": "private", "first_name": "Member"},
+            "text": "note foo=bar https://www.pixiv.net/artworks/123456?ref=1"
+        }
+    }))
+    .unwrap();
+    for (msg, args) in [
+        (
+            test_chat_message(chat_id, "/download"),
+            "https://www.pixiv.net/artworks/123456?foo=bar".to_string(),
+        ),
+        (reply_with_kv, String::new()),
+    ] {
+        no_pixiv_handler
+            .handle_download(bot.clone(), msg, chat_id, args)
+            .await
+            .unwrap();
+        let notice: Value = serde_json::from_slice(&notices_rx.try_recv().unwrap().body).unwrap();
+        assert_eq!(notice["text"].as_str(), Some("Pixiv 功能未启用"));
+    }
+
     // 2. When Telegram SendMessage fails for a Pixiv Telegraph page, no rewrite row is enqueued.
     let pixiv_client = PixivClient::new("fake".into()).unwrap();
     let handler = BotHandler::new(crate::bot::BotHandlerConfig {
