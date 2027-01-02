@@ -121,6 +121,7 @@ async fn test_eh_queue_status_snapshot_scopes_orders_and_selects_recent_terminal
                 &EhGalleryVariant::archive("1280x"),
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()
@@ -162,6 +163,7 @@ async fn test_eh_queue_status_snapshot_scopes_orders_and_selects_recent_terminal
                 &EhGalleryVariant::archive("1280x"),
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()
@@ -185,6 +187,7 @@ async fn test_eh_queue_status_snapshot_scopes_orders_and_selects_recent_terminal
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -204,6 +207,7 @@ async fn test_eh_queue_status_snapshot_scopes_orders_and_selects_recent_terminal
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -276,6 +280,7 @@ async fn estatus_joins_active_job_state_and_preserves_unbound_terminal_history()
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -304,6 +309,7 @@ async fn estatus_joins_active_job_state_and_preserves_unbound_terminal_history()
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -330,6 +336,7 @@ async fn estatus_joins_active_job_state_and_preserves_unbound_terminal_history()
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -349,6 +356,7 @@ async fn estatus_joins_active_job_state_and_preserves_unbound_terminal_history()
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -375,6 +383,7 @@ async fn estatus_joins_active_job_state_and_preserves_unbound_terminal_history()
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()

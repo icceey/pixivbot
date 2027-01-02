@@ -215,6 +215,7 @@ impl BotHandler {
                         &variant,
                         fingerprint.as_deref(),
                         sends_archive,
+                        None,
                     )
                     .await
                 {

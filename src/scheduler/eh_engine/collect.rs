@@ -1,8 +1,8 @@
-use crate::config::{EhentaiConfig, MultiDelivery};
+use crate::config::EhentaiConfig;
 use crate::db::repo::eh_download_queue::SOURCE_SUBSCRIPTION;
 use crate::db::repo::eh_gallery_jobs::EhGalleryVariant;
 use crate::db::types::{
-    EhFilter, EhPendingGallery, EhTagState, EhTaskKey, SubscriptionState, TaskType,
+    EhDeliveryModes, EhFilter, EhPendingGallery, EhTagState, EhTaskKey, SubscriptionState, TaskType,
 };
 use crate::db::{entities::subscriptions, repo::Repo};
 use crate::scheduler::helpers::{eh_tag_subscription_state, wait_for_shutdown};
@@ -107,15 +107,8 @@ impl EhEngine {
                 continue;
             }
 
-            let (send_archive, telegraph) = self.effective_delivery(&sub);
             let (updated_sub, updated_state, remaining_slots) = self
-                .drain_pending_backlog(
-                    &sub,
-                    state,
-                    self.config.max_push_per_tick,
-                    send_archive,
-                    telegraph,
-                )
+                .drain_pending_backlog(&sub, state, self.config.max_push_per_tick)
                 .await?;
             if updated_state.pending_galleries.is_empty() && remaining_slots > 0 {
                 prepared_subs.push((updated_sub, remaining_slots));
@@ -238,11 +231,14 @@ impl EhEngine {
         Ok(all_refs)
     }
 
-    fn effective_delivery(&self, sub: &subscriptions::Model) -> (bool, bool) {
+    fn effective_delivery_modes(
+        &self,
+        sub: &subscriptions::Model,
+        filecount: Option<u32>,
+    ) -> EhDeliveryModes {
+        let single = sub.delivery.effective_single(&self.config.default_single);
         let multi = sub.delivery.effective_multi(&self.config.default_multi);
-        let send_archive = multi.contains(&MultiDelivery::Zip);
-        let telegraph = self.telegraph_available && multi.contains(&MultiDelivery::Telegraph);
-        (send_archive, telegraph)
+        EhDeliveryModes::resolve_for_gallery(single, &multi, filecount, self.telegraph_available)
     }
 
     pub(super) async fn drain_pending_backlog(
@@ -250,8 +246,6 @@ impl EhEngine {
         sub: &subscriptions::Model,
         mut state: EhTagState,
         mut remaining_slots: usize,
-        send_archive: bool,
-        telegraph: bool,
     ) -> Result<(subscriptions::Model, EhTagState, usize)> {
         let variant = EhGalleryVariant::for_request(
             self.client.is_logged_in(),
@@ -280,6 +274,7 @@ impl EhEngine {
                 );
                 continue;
             }
+            let modes = self.effective_delivery_modes(sub, pending.effective_filecount());
             let consumed_slot = match self
                 .repo
                 .enqueue_eh_subscription_download(
@@ -288,10 +283,11 @@ impl EhEngine {
                     pending.gid as i64,
                     &pending.token,
                     &pending.title,
-                    telegraph,
+                    modes.needs_telegraph(),
                     &variant,
                     pending.fingerprint.as_deref(),
-                    send_archive,
+                    self.config.default_sends_archive(),
+                    Some(&modes),
                 )
                 .await
             {
@@ -386,12 +382,11 @@ impl EhEngine {
 
         let sub_filter = sub.eh_filter();
         let mut remaining_slots = max_push;
-        let (send_archive, telegraph) = self.effective_delivery(sub);
 
         // Step 1: Consume pending backlog first (galleries from previous overflow).
         if !state.pending_galleries.is_empty() {
             let (_updated_sub, updated_state, remaining) = self
-                .drain_pending_backlog(sub, state, remaining_slots, send_archive, telegraph)
+                .drain_pending_backlog(sub, state, remaining_slots)
                 .await?;
             state = updated_state;
             remaining_slots = remaining;
@@ -411,6 +406,7 @@ impl EhEngine {
                 title: g.title.clone(),
                 posted: g.posted,
                 fingerprint: Some(g.source_fingerprint()),
+                filecount: Some(g.filecount),
             })
             .collect();
 
@@ -438,6 +434,7 @@ impl EhEngine {
                 );
                 continue;
             }
+            let modes = self.effective_delivery_modes(sub, gallery.effective_filecount());
             let consumed_slot = match self
                 .repo
                 .enqueue_eh_subscription_download(
@@ -446,10 +443,11 @@ impl EhEngine {
                     gallery.gid as i64,
                     &gallery.token,
                     &gallery.title,
-                    telegraph,
+                    modes.needs_telegraph(),
                     &variant,
                     gallery.fingerprint.as_deref(),
-                    send_archive,
+                    self.config.default_sends_archive(),
+                    Some(&modes),
                 )
                 .await
             {

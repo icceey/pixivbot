@@ -482,6 +482,7 @@ impl BotHandler {
                 &variant,
                 Some(&fingerprint),
                 sends_archive,
+                None,
             )
             .await
         {
@@ -631,6 +632,7 @@ impl BotHandler {
                 &variant,
                 Some(&fingerprint),
                 self.eh_config.default_sends_archive(),
+                None,
             )
             .await
         {

@@ -21,6 +21,7 @@ async fn two_chats_share_one_download_purchase_artifact_and_completion() {
                 &variant,
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()
@@ -36,6 +37,7 @@ async fn two_chats_share_one_download_purchase_artifact_and_completion() {
                 &variant,
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()

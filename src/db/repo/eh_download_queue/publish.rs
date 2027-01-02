@@ -2,8 +2,9 @@ use super::*;
 
 impl Repo {
     /// Reopen a cleaned rewrite-retained job only when this waiting delivery
-    /// still needs its archive. The source claim is intentionally deferred to
-    /// the policy-aware download selector after this transaction commits.
+    /// still needs its local ZIP artifact (for ZIP archive or direct media).
+    /// The source claim is intentionally deferred to the policy-aware download
+    /// selector after this transaction commits.
     async fn recover_eh_job_for_missing_archive_in_txn(
         &self,
         txn: &DatabaseTransaction,
@@ -11,8 +12,7 @@ impl Repo {
         job: &eh_gallery_jobs::Model,
         send_archive: bool,
     ) -> Result<bool> {
-        if !send_archive
-            || delivery.archive_sent_at.is_some()
+        if !delivery.needs_pending_local_artifact(send_archive)
             || job.status != JOB_STATUS_DOWNLOADED
             || job.zip_path.is_some()
             || job.cleanup_status != CLEANUP_STATUS_NONE
@@ -22,14 +22,14 @@ impl Repo {
             return Ok(false);
         }
 
-        let delivery_still_waiting_for_archive = Expr::exists(
+        let delivery_still_waiting_for_artifact = Expr::exists(
             Query::select()
                 .expr(Expr::value(1))
                 .from(eh_download_queue::Entity)
                 .and_where(eh_download_queue::Column::Id.eq(delivery.id))
                 .and_where(eh_download_queue::Column::JobId.eq(job.id))
                 .and_where(eh_download_queue::Column::Status.eq(STATUS_WAITING))
-                .and_where(eh_download_queue::Column::ArchiveSentAt.is_null())
+                .cond_where(eh_pending_local_artifact_delivery_filter(send_archive))
                 .and_where(optional_eh_delivery_datetime_filter(
                     eh_download_queue::Column::StartedAt,
                     delivery.started_at,
@@ -62,7 +62,7 @@ impl Repo {
             .filter(eh_gallery_jobs::Column::TelegraphStatus.eq(&job.telegraph_status))
             .filter(eh_gallery_jobs::Column::TelegraphRequired.eq(job.telegraph_required))
             .filter(eh_job_claim_generation_filter(job.started_at))
-            .filter(delivery_still_waiting_for_archive)
+            .filter(delivery_still_waiting_for_artifact)
             .exec(txn)
             .await
             .context("Failed to recover shared EH job with a missing archive")?;
@@ -84,47 +84,41 @@ impl Repo {
                 .context("Failed to begin shared EH delivery publish claim transaction")?;
             let result = async {
                 let mut committed_state_transition = false;
-                if send_archive {
-                    let missing_archive_candidates = eh_download_queue::Entity::find()
-                        .find_also_related(eh_gallery_jobs::Entity)
-                        .filter(eh_download_queue::Column::Status.eq(STATUS_WAITING))
-                        .filter(eh_download_queue::Column::JobId.is_not_null())
-                        .filter(eh_download_queue::Column::ArchiveSentAt.is_null())
-                        .filter(eh_gallery_jobs::Column::Status.eq(JOB_STATUS_DOWNLOADED))
-                        .filter(eh_gallery_jobs::Column::ZipPath.is_null())
-                        .filter(eh_gallery_jobs::Column::CleanupStatus.eq(CLEANUP_STATUS_NONE))
-                        .filter(eh_gallery_jobs::Column::BackgroundDownloadStatus.is_null())
-                        .filter(
-                            eh_gallery_jobs::Column::TelegraphStatus.ne(TELEGRAPH_STATUS_UPLOADING),
+                let missing_archive_candidates = eh_download_queue::Entity::find()
+                    .find_also_related(eh_gallery_jobs::Entity)
+                    .filter(eh_download_queue::Column::Status.eq(STATUS_WAITING))
+                    .filter(eh_download_queue::Column::JobId.is_not_null())
+                    .filter(eh_pending_local_artifact_delivery_filter(send_archive))
+                    .filter(eh_gallery_jobs::Column::Status.eq(JOB_STATUS_DOWNLOADED))
+                    .filter(eh_gallery_jobs::Column::ZipPath.is_null())
+                    .filter(eh_gallery_jobs::Column::CleanupStatus.eq(CLEANUP_STATUS_NONE))
+                    .filter(eh_gallery_jobs::Column::BackgroundDownloadStatus.is_null())
+                    .filter(eh_gallery_jobs::Column::TelegraphStatus.ne(TELEGRAPH_STATUS_UPLOADING))
+                    .filter(
+                        eh_download_queue::Column::NextRetryAt
+                            .is_null()
+                            .or(eh_download_queue::Column::NextRetryAt.lte(now)),
+                    )
+                    .order_by(eh_download_queue::Column::CreatedAt, Order::Asc)
+                    .order_by(eh_download_queue::Column::Id, Order::Asc)
+                    .limit(PUBLISH_MAINTENANCE_BATCH_SIZE)
+                    .all(&txn)
+                    .await
+                    .context("Failed to fetch missing-archive shared EH deliveries for publish")?;
+                for (delivery, job) in missing_archive_candidates {
+                    let Some(job) = job else {
+                        continue;
+                    };
+                    if self
+                        .recover_eh_job_for_missing_archive_in_txn(
+                            &txn,
+                            &delivery,
+                            &job,
+                            send_archive,
                         )
-                        .filter(
-                            eh_download_queue::Column::NextRetryAt
-                                .is_null()
-                                .or(eh_download_queue::Column::NextRetryAt.lte(now)),
-                        )
-                        .order_by(eh_download_queue::Column::CreatedAt, Order::Asc)
-                        .order_by(eh_download_queue::Column::Id, Order::Asc)
-                        .limit(PUBLISH_MAINTENANCE_BATCH_SIZE)
-                        .all(&txn)
-                        .await
-                        .context(
-                            "Failed to fetch missing-archive shared EH deliveries for publish",
-                        )?;
-                    for (delivery, job) in missing_archive_candidates {
-                        let Some(job) = job else {
-                            continue;
-                        };
-                        if self
-                            .recover_eh_job_for_missing_archive_in_txn(
-                                &txn,
-                                &delivery,
-                                &job,
-                                send_archive,
-                            )
-                            .await?
-                        {
-                            committed_state_transition = true;
-                        }
+                        .await?
+                    {
+                        committed_state_transition = true;
                     }
                 }
 
@@ -504,6 +498,68 @@ impl Repo {
                     txn.rollback()
                         .await
                         .context("Failed to roll back shared EH archive sent-marker transaction")?;
+                    Err(error)
+                }
+            }
+        })
+        .await
+    }
+
+    /// Persist the direct-media marker (`photo` / `file` / `album`) for one
+    /// delivery immediately after Telegram accepts all requested direct media.
+    /// The marker is deliberately delivery-local and updated transactionally
+    /// alongside `eh_gallery_push_ledger`.
+    pub async fn mark_eh_media_delivery_sent(
+        &self,
+        expected: &eh_download_queue::Model,
+    ) -> Result<()> {
+        let delivery_id = expected.id;
+        retry_on_sqlite_lock(|| async {
+            let txn = self
+                .db
+                .begin()
+                .await
+                .context("Failed to begin shared EH media sent-marker transaction")?;
+            let result: Result<()> = async {
+                let sent_at = Local::now().naive_local();
+                let marked = eh_download_queue::Entity::update_many()
+                    .col_expr(
+                        eh_download_queue::Column::MediaSentAt,
+                        Expr::value(Some(sent_at)),
+                    )
+                    .filter(eh_download_queue::Column::Id.eq(delivery_id))
+                    .filter(claim_generation_filter(expected.started_at))
+                    .filter(job_id_filter(expected.job_id))
+                    .filter(eh_download_queue::Column::Status.eq(STATUS_PUBLISHING))
+                    .filter(eh_download_queue::Column::MediaSentAt.is_null())
+                    .exec(&txn)
+                    .await
+                    .context("Failed to mark shared EH media delivery sent")?;
+                if marked.rows_affected != 1 {
+                    anyhow::bail!(
+                        "Cannot mark media sent for shared EH delivery {}: publishing claim changed",
+                        delivery_id
+                    );
+                }
+                record_eh_push_in_txn(
+                    &txn,
+                    expected.chat_id,
+                    expected.gid,
+                    EhPushSurface::Media,
+                    sent_at,
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(()) => txn
+                    .commit()
+                    .await
+                    .context("Failed to commit shared EH media sent-marker transaction"),
+                Err(error) => {
+                    txn.rollback()
+                        .await
+                        .context("Failed to roll back shared EH media sent-marker transaction")?;
                     Err(error)
                 }
             }

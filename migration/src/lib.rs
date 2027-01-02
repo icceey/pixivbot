@@ -28,6 +28,7 @@ mod m20261101_000000_collection_jobs;
 mod m20261101_000100_collection_job_retries;
 mod m20270102_000000_unified_subscription_model;
 mod m20270102_000100_telegraph_rewrites_and_collection_outputs;
+mod m20270102_000200_eh_multi_surface_delivery;
 
 pub struct Migrator;
 
@@ -63,6 +64,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261101_000100_collection_job_retries::Migration),
             Box::new(m20270102_000000_unified_subscription_model::Migration),
             Box::new(m20270102_000100_telegraph_rewrites_and_collection_outputs::Migration),
+            Box::new(m20270102_000200_eh_multi_surface_delivery::Migration),
         ]
     }
 }

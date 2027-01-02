@@ -2,6 +2,7 @@ use super::caption::CaptionStrategy;
 use super::{
     BatchSendResult, ContinuationNumbering, DownloadButtonConfig, Notifier, MAX_PER_GROUP,
 };
+use std::path::PathBuf;
 use teloxide::prelude::*;
 use teloxide::types::ChatAction;
 use tracing::{error, info, warn};
@@ -40,6 +41,34 @@ impl Notifier {
             }
         };
 
+        self.send_local_media_batches(
+            chat_id,
+            &local_paths,
+            caption_strategy,
+            has_spoiler,
+            download_config,
+            continuation_numbering,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn send_local_media_batches(
+        &self,
+        chat_id: ChatId,
+        local_paths: &[PathBuf],
+        caption_strategy: CaptionStrategy<'_>,
+        has_spoiler: bool,
+        download_config: &DownloadButtonConfig,
+        continuation_numbering: Option<ContinuationNumbering>,
+        silent_first_batch: bool,
+    ) -> BatchSendResult {
+        let total = local_paths.len();
+        if total == 0 {
+            return BatchSendResult::all_failed(0);
+        }
+
         let continuation_numbering =
             continuation_numbering.unwrap_or_else(|| ContinuationNumbering::for_item_count(total));
         let total_batches = continuation_numbering.total_batches;
@@ -63,7 +92,8 @@ impl Notifier {
                 CaptionStrategy::Shared(caption) => CaptionStrategy::Shared(*caption),
             };
 
-            let silent = continuation_numbering.display_batch_number(batch_idx) > 1;
+            let silent =
+                silent_first_batch || continuation_numbering.display_batch_number(batch_idx) > 1;
 
             match self
                 .send_media_batch(

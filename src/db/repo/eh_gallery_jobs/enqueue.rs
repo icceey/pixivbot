@@ -31,9 +31,9 @@ async fn try_apply_cached_eh_result_in_txn(
         return Ok(false);
     }
 
-    let has_archive_demand =
-        send_archive && has_active_eh_archive_delivery_in_txn(txn, job.id).await?;
-    let make_zipless_ready = !has_archive_demand
+    let has_local_artifact_demand =
+        has_active_eh_local_artifact_delivery_in_txn(txn, job.id, send_archive).await?;
+    let make_zipless_ready = !has_local_artifact_demand
         && job.status == JOB_STATUS_PENDING
         && job.background_download_status.is_none();
     let now = Local::now().naive_local();
@@ -121,6 +121,20 @@ async fn try_apply_cached_eh_result_in_txn(
     Ok(updated.rows_affected == 1)
 }
 
+fn legacy_eh_delivery_modes(send_archive: bool, telegraph: bool) -> EhDeliveryModes {
+    let mut multi = Vec::new();
+    if send_archive {
+        multi.push(MultiDelivery::Zip);
+    }
+    if telegraph {
+        multi.push(MultiDelivery::Telegraph);
+    }
+    EhDeliveryModes {
+        single: Vec::new(),
+        multi,
+    }
+}
+
 impl Repo {
     /// Enqueue a direct EH request and atomically bind its delivery to the
     /// canonical shared-gallery job for the requested variant.
@@ -136,15 +150,21 @@ impl Repo {
         variant: &EhGalleryVariant,
         fingerprint: Option<&str>,
         send_archive: bool,
+        delivery_modes: Option<&EhDeliveryModes>,
     ) -> Result<Option<eh_download_queue::Model>> {
+        let normalized_modes = delivery_modes.cloned().map(EhDeliveryModes::normalize);
+        let effective_telegraph = normalized_modes
+            .as_ref()
+            .map_or(telegraph, EhDeliveryModes::needs_telegraph);
         self.enqueue_eh_download_request(EhEnqueueRequest {
             chat_id,
             gid,
             token,
             title,
             fingerprint: fingerprint.map(str::to_owned),
-            telegraph,
+            telegraph: effective_telegraph,
             send_archive,
+            delivery_modes: normalized_modes.as_ref(),
             source,
             subscription_id: None,
             variant,
@@ -166,15 +186,21 @@ impl Repo {
         variant: &EhGalleryVariant,
         fingerprint: Option<&str>,
         send_archive: bool,
+        delivery_modes: Option<&EhDeliveryModes>,
     ) -> Result<Option<eh_download_queue::Model>> {
+        let normalized_modes = delivery_modes.cloned().map(EhDeliveryModes::normalize);
+        let effective_telegraph = normalized_modes
+            .as_ref()
+            .map_or(telegraph, EhDeliveryModes::needs_telegraph);
         self.enqueue_eh_download_request(EhEnqueueRequest {
             chat_id,
             gid,
             token,
             title,
             fingerprint: fingerprint.map(str::to_owned),
-            telegraph,
+            telegraph: effective_telegraph,
             send_archive,
+            delivery_modes: normalized_modes.as_ref(),
             source: SOURCE_SUBSCRIPTION,
             subscription_id: Some(subscription_id),
             variant,
@@ -257,6 +283,12 @@ impl Repo {
         txn: &DatabaseTransaction,
         req: &EhEnqueueRequest<'_>,
     ) -> Result<Option<i32>> {
+        let req_needs_archive = req
+            .delivery_modes
+            .map_or(req.send_archive, EhDeliveryModes::needs_archive);
+        let req_needs_media = req.delivery_modes.is_some_and(EhDeliveryModes::needs_media);
+        let req_needs_telegraph = req.telegraph;
+
         let push_ledger = if req.source == SOURCE_SUBSCRIPTION {
             eh_gallery_push_ledger::Entity::find()
                 .filter(eh_gallery_push_ledger::Column::ChatId.eq(req.chat_id))
@@ -267,22 +299,29 @@ impl Repo {
         } else {
             None
         };
-        let premarked_archive_sent_at = if req.source == SOURCE_SUBSCRIPTION {
+        let premarked_archive_sent_at = if req.source == SOURCE_SUBSCRIPTION && req_needs_archive {
             push_ledger
                 .as_ref()
                 .and_then(|ledger| ledger.archive_sent_at)
         } else {
             None
         };
-        let premarked_telegraph_sent_at = if req.source == SOURCE_SUBSCRIPTION && req.telegraph {
-            push_ledger
-                .as_ref()
-                .and_then(|ledger| ledger.telegraph_sent_at)
+        let premarked_media_sent_at = if req.source == SOURCE_SUBSCRIPTION && req_needs_media {
+            push_ledger.as_ref().and_then(|ledger| ledger.media_sent_at)
         } else {
             None
         };
-        if (!req.send_archive || premarked_archive_sent_at.is_some())
-            && (!req.telegraph || premarked_telegraph_sent_at.is_some())
+        let premarked_telegraph_sent_at =
+            if req.source == SOURCE_SUBSCRIPTION && req_needs_telegraph {
+                push_ledger
+                    .as_ref()
+                    .and_then(|ledger| ledger.telegraph_sent_at)
+            } else {
+                None
+            };
+        if (!req_needs_archive || premarked_archive_sent_at.is_some())
+            && (!req_needs_media || premarked_media_sent_at.is_some())
+            && (!req_needs_telegraph || premarked_telegraph_sent_at.is_some())
         {
             return Ok(None);
         }
@@ -297,11 +336,12 @@ impl Repo {
                 req,
                 job.id,
                 premarked_archive_sent_at,
+                premarked_media_sent_at,
                 premarked_telegraph_sent_at,
             )
             .await?;
 
-        if req.telegraph && premarked_telegraph_sent_at.is_none() && started_new_generation {
+        if req_needs_telegraph && premarked_telegraph_sent_at.is_none() && started_new_generation {
             try_apply_cached_eh_result_in_txn(txn, job.id, req.send_archive).await?;
         }
 
@@ -442,8 +482,14 @@ impl Repo {
         req: &EhEnqueueRequest<'_>,
         requested_job_id: i32,
         premarked_archive_sent_at: Option<DateTime>,
+        premarked_media_sent_at: Option<DateTime>,
         premarked_telegraph_sent_at: Option<DateTime>,
     ) -> Result<EhDeliveryResolution> {
+        let req_delivery_modes_json = req
+            .delivery_modes
+            .map(EhDeliveryModes::to_json)
+            .transpose()
+            .context("Failed to serialize EH delivery modes")?;
         let existing = eh_download_queue::Entity::find()
             .filter(eh_download_queue::Column::ChatId.eq(req.chat_id))
             .filter(eh_download_queue::Column::Gid.eq(req.gid))
@@ -469,7 +515,9 @@ impl Repo {
                 status: Set(DELIVERY_STATUS_WAITING.to_string()),
                 created_at: Set(Local::now().naive_local()),
                 archive_sent_at: Set(premarked_archive_sent_at),
+                media_sent_at: Set(premarked_media_sent_at),
                 telegraph_sent_at: Set(premarked_telegraph_sent_at),
+                delivery_modes: Set(req_delivery_modes_json),
                 ..Default::default()
             }
             .insert(txn)
@@ -484,6 +532,7 @@ impl Repo {
             merged_subscription_ids,
             merged_telegraph_subscription_ids,
             merged_telegraph,
+            merged_delivery_modes,
         ) = if terminal {
             // A terminal record is history, not an owner of the next
             // delivery wave. Start that wave from the request alone.
@@ -496,6 +545,7 @@ impl Repo {
                     None
                 },
                 req.telegraph,
+                req_delivery_modes_json.clone(),
             )
         } else {
             let merged_source = if existing.source == SOURCE_DIRECT || req.source == SOURCE_DIRECT {
@@ -522,15 +572,37 @@ impl Repo {
             } else {
                 existing.telegraph || req.telegraph
             };
+            let merged_delivery_modes =
+                if existing.delivery_modes.is_none() && req.delivery_modes.is_none() {
+                    None
+                } else {
+                    let existing_modes = existing.parsed_delivery_modes().unwrap_or_else(|| {
+                        legacy_eh_delivery_modes(req.send_archive, existing.telegraph)
+                    });
+                    let req_modes = req.delivery_modes.cloned().unwrap_or_else(|| {
+                        legacy_eh_delivery_modes(req.send_archive, req.telegraph)
+                    });
+                    let mut merged = existing_modes.merged_with(&req_modes);
+                    if !merged_telegraph {
+                        merged = merged.without_telegraph();
+                    }
+                    Some(
+                        merged
+                            .to_json()
+                            .context("Failed to serialize merged EH delivery modes")?,
+                    )
+                };
             (
                 merged_source,
                 merged_subscription_ids,
                 merged_telegraph_subscription_ids,
                 merged_telegraph,
+                merged_delivery_modes,
             )
         };
-        let marker_bearing =
-            existing.archive_sent_at.is_some() || existing.telegraph_sent_at.is_some();
+        let marker_bearing = existing.archive_sent_at.is_some()
+            || existing.media_sent_at.is_some()
+            || existing.telegraph_sent_at.is_some();
         let direct_marker_bearing_rebind = !terminal
             && req.source == SOURCE_DIRECT
             && existing.job_id != Some(requested_job_id)
@@ -578,6 +650,7 @@ impl Repo {
                     source: Set(merged_source.to_string()),
                     subscription_ids: Set(merged_subscription_ids),
                     telegraph_subscription_ids: Set(merged_telegraph_subscription_ids),
+                    delivery_modes: Set(merged_delivery_modes),
                     ..Default::default()
                 })
                 .filter(eh_download_queue::Column::Id.eq(existing.id))
@@ -591,6 +664,10 @@ impl Repo {
                 .filter(nullable_eq(
                     eh_download_queue::Column::TelegraphSubscriptionIds,
                     existing.telegraph_subscription_ids.as_deref(),
+                ))
+                .filter(nullable_eq(
+                    eh_download_queue::Column::DeliveryModes,
+                    existing.delivery_modes.as_deref(),
                 ))
                 .exec(txn)
                 .await
@@ -620,6 +697,7 @@ impl Repo {
                     source: Set(merged_source.to_string()),
                     subscription_ids: Set(merged_subscription_ids),
                     telegraph_subscription_ids: Set(merged_telegraph_subscription_ids),
+                    delivery_modes: Set(merged_delivery_modes),
                     status: Set(DELIVERY_STATUS_WAITING.to_string()),
                     file_size: Set(0_i64),
                     gp_cost: Set(0_i64),
@@ -631,6 +709,7 @@ impl Repo {
                     telegraph_url: Set(None),
                     next_retry_at: Set(None),
                     archive_sent_at: Set(None),
+                    media_sent_at: Set(None),
                     telegraph_sent_at: Set(None),
                     ..Default::default()
                 })
@@ -650,7 +729,12 @@ impl Repo {
                     eh_download_queue::Column::TelegraphSubscriptionIds,
                     existing.telegraph_subscription_ids.as_deref(),
                 ))
+                .filter(nullable_eq(
+                    eh_download_queue::Column::DeliveryModes,
+                    existing.delivery_modes.as_deref(),
+                ))
                 .filter(eh_download_queue::Column::ArchiveSentAt.is_null())
+                .filter(eh_download_queue::Column::MediaSentAt.is_null())
                 .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
                 .exec(txn)
                 .await
@@ -689,13 +773,23 @@ impl Repo {
             } else {
                 None
             };
+            let reset_delivery_modes = if subscription_fingerprint_generation_rebind {
+                merged_delivery_modes.clone()
+            } else {
+                req_delivery_modes_json
+            };
             let reset_archive_sent_at = if subscription_fingerprint_generation_rebind {
-                existing.archive_sent_at
+                existing.archive_sent_at.or(premarked_archive_sent_at)
             } else {
                 premarked_archive_sent_at
             };
+            let reset_media_sent_at = if subscription_fingerprint_generation_rebind {
+                existing.media_sent_at.or(premarked_media_sent_at)
+            } else {
+                premarked_media_sent_at
+            };
             let reset_telegraph_sent_at = if subscription_fingerprint_generation_rebind {
-                existing.telegraph_sent_at
+                existing.telegraph_sent_at.or(premarked_telegraph_sent_at)
             } else {
                 premarked_telegraph_sent_at
             };
@@ -708,6 +802,7 @@ impl Repo {
                     source: Set(reset_source.to_string()),
                     subscription_ids: Set(reset_subscription_ids),
                     telegraph_subscription_ids: Set(reset_telegraph_subscription_ids),
+                    delivery_modes: Set(reset_delivery_modes),
                     status: Set(DELIVERY_STATUS_WAITING.to_string()),
                     file_size: Set(0_i64),
                     gp_cost: Set(0_i64),
@@ -719,6 +814,7 @@ impl Repo {
                     telegraph_url: Set(None),
                     next_retry_at: Set(None),
                     archive_sent_at: Set(reset_archive_sent_at),
+                    media_sent_at: Set(reset_media_sent_at),
                     telegraph_sent_at: Set(reset_telegraph_sent_at),
                     background_download_status: Set(None),
                     background_download_started_at: Set(None),
@@ -754,8 +850,16 @@ impl Repo {
                         existing.telegraph_subscription_ids.as_deref(),
                     ))
                     .filter(nullable_eq(
+                        eh_download_queue::Column::DeliveryModes,
+                        existing.delivery_modes.as_deref(),
+                    ))
+                    .filter(nullable_eq(
                         eh_download_queue::Column::ArchiveSentAt,
                         existing.archive_sent_at,
+                    ))
+                    .filter(nullable_eq(
+                        eh_download_queue::Column::MediaSentAt,
+                        existing.media_sent_at,
                     ))
                     .filter(nullable_eq(
                         eh_download_queue::Column::TelegraphSentAt,
@@ -794,6 +898,10 @@ impl Repo {
                 source: Set(merged_source.to_string()),
                 subscription_ids: Set(merged_subscription_ids),
                 telegraph_subscription_ids: Set(merged_telegraph_subscription_ids),
+                delivery_modes: Set(merged_delivery_modes),
+                archive_sent_at: Set(existing.archive_sent_at.or(premarked_archive_sent_at)),
+                media_sent_at: Set(existing.media_sent_at.or(premarked_media_sent_at)),
+                telegraph_sent_at: Set(existing.telegraph_sent_at.or(premarked_telegraph_sent_at)),
                 status: Set(target_status.to_string()),
                 ..Default::default()
             })
@@ -814,8 +922,16 @@ impl Repo {
             existing.telegraph_subscription_ids.as_deref(),
         ));
         update = update.filter(nullable_eq(
+            eh_download_queue::Column::DeliveryModes,
+            existing.delivery_modes.as_deref(),
+        ));
+        update = update.filter(nullable_eq(
             eh_download_queue::Column::ArchiveSentAt,
             existing.archive_sent_at,
+        ));
+        update = update.filter(nullable_eq(
+            eh_download_queue::Column::MediaSentAt,
+            existing.media_sent_at,
         ));
         update = update.filter(nullable_eq(
             eh_download_queue::Column::TelegraphSentAt,

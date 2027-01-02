@@ -38,6 +38,7 @@ async fn markerless_publish_claim_rebinds_to_direct_original_before_chat_lock() 
             &EhGalleryVariant::archive("original"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -357,6 +358,7 @@ async fn direct_archive_only_variant_after_partial_publish_starts_a_clean_delive
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -429,6 +431,7 @@ async fn direct_archive_only_variant_after_partial_publish_starts_a_clean_delive
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -450,6 +453,7 @@ async fn direct_archive_only_variant_after_partial_publish_starts_a_clean_delive
             &EhGalleryVariant::archive("original"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -472,6 +476,7 @@ async fn direct_archive_only_variant_after_partial_publish_starts_a_clean_delive
             &EhGalleryVariant::archive("original"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -849,6 +854,7 @@ async fn late_telegraph_demand_missing_zip_defers_archive_and_advances_upload_ge
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -863,6 +869,7 @@ async fn late_telegraph_demand_missing_zip_defers_archive_and_advances_upload_ge
         &variant,
         None,
         true,
+        None,
     )
     .await
     .unwrap()
@@ -909,6 +916,7 @@ async fn late_telegraph_demand_missing_zip_defers_archive_and_advances_upload_ge
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1090,4 +1098,561 @@ async fn hung_telegraph_send_releases_chat_and_preserves_archive_progress() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn multi_surface_delivery_tracks_media_separately_and_retains_zip_until_all_surfaces_finish()
+{
+    let repo = Arc::new(tests_helpers::setup_test_db().await.unwrap());
+    setup_chat(&repo, -100, true).await;
+    setup_chat(&repo, -200, true).await;
+
+    let task = repo
+        .get_or_create_task(
+            TaskType::Ehentai,
+            "eh:artist:multi-surface".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    let sub_a = repo
+        .upsert_subscription(
+            -100,
+            task.id,
+            crate::db::types::TagFilter::default(),
+            None,
+            crate::db::types::DeliveryPreference {
+                multi: Some(vec![MultiDelivery::Album, MultiDelivery::Telegraph]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sub_b = repo
+        .upsert_subscription(
+            -200,
+            task.id,
+            crate::db::types::TagFilter::default(),
+            None,
+            crate::db::types::DeliveryPreference {
+                multi: Some(vec![MultiDelivery::File, MultiDelivery::Zip]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Global default disables archive to verify per-delivery overrides work end-to-end.
+    let mut cfg = make_config();
+    cfg.default_multi = vec![MultiDelivery::Telegraph];
+    let config = Arc::new(cfg);
+
+    let eh_server = MockServer::start().await;
+    let tg_server = MockServer::start().await;
+    let temp = tempfile::tempdir().unwrap();
+    let gid = 97_101_u64;
+    let token = "abcd971010";
+    let gallery = EhGallery {
+        gid,
+        token: token.to_string(),
+        title: "Multi Surface Gallery".to_string(),
+        title_jpn: None,
+        category: "Doujinshi".to_string(),
+        thumb: "https://ehgt.org/t/97101.jpg".to_string(),
+        uploader: "tester".to_string(),
+        posted: 1_700_000_100,
+        filecount: 2,
+        filesize: 2048,
+        expunged: false,
+        rating: 4.6,
+        tags: vec!["artist:multi-surface".to_string()],
+    };
+
+    let engine = EhEngine::new(
+        Arc::clone(&repo),
+        make_eh_client(&eh_server),
+        Arc::clone(&config),
+        true,
+        60,
+    );
+    engine
+        .process_eh_sub_with_slots(&sub_a, std::slice::from_ref(&gallery), 3)
+        .await
+        .unwrap();
+    engine
+        .process_eh_sub_with_slots(&sub_b, std::slice::from_ref(&gallery), 3)
+        .await
+        .unwrap();
+
+    let delivery_a = eh_download_queue::Entity::find()
+        .filter(eh_download_queue::Column::ChatId.eq(-100))
+        .filter(eh_download_queue::Column::Gid.eq(gid as i64))
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    let delivery_b = eh_download_queue::Entity::find()
+        .filter(eh_download_queue::Column::ChatId.eq(-200))
+        .filter(eh_download_queue::Column::Gid.eq(gid as i64))
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery_a.job_id, delivery_b.job_id);
+    assert!(delivery_a.telegraph);
+    assert!(!delivery_b.telegraph);
+
+    let source_zip = temp.path().join("source-multi.zip");
+    create_test_zip(&source_zip, 2);
+    let download_url = format!("{}/archive/{gid}/0", eh_server.uri());
+    mock_archiver(
+        &eh_server,
+        gid,
+        token,
+        ArchiverPage {
+            keyed: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    mock_eh_archiver_post(&eh_server, &download_url).await;
+    mock_eh_archive_download(
+        &eh_server,
+        &format!("/archive/{gid}/0"),
+        std::fs::read(&source_zip).unwrap(),
+    )
+    .await;
+
+    EhDownloadWorker::new(
+        Arc::clone(&repo),
+        make_eh_client(&eh_server),
+        Arc::clone(&config),
+        temp.path().to_path_buf(),
+        Main,
+        None,
+    )
+    .tick()
+    .await
+    .unwrap();
+
+    mock_telegraph_create_page(&tg_server).await;
+    let uploader = Arc::new(ZipFirstMockUploader::default());
+    EhUploadWorker::new(
+        Arc::clone(&repo),
+        make_notifier(&tg_server),
+        make_telegraph_client(&tg_server),
+        uploader,
+        None,
+        None,
+        Arc::clone(&config),
+    )
+    .tick()
+    .await
+    .unwrap();
+
+    // After Telegraph upload finishes, the shared ZIP must remain retained because
+    // Chat A still needs Album and Chat B still needs File + Zip.
+    let job_after_upload = job_for_delivery(&repo, &delivery_a).await;
+    let shared_zip_path = job_after_upload
+        .zip_path
+        .clone()
+        .expect("downloaded ZIP path");
+    assert_eq!(job_after_upload.telegraph_status, TELEGRAPH_STATUS_READY);
+    assert_eq!(job_after_upload.cleanup_status, CLEANUP_STATUS_NONE);
+    assert!(std::path::Path::new(&shared_zip_path).exists());
+
+    struct BodyLossyContains(&'static str);
+    impl wiremock::Match for BodyLossyContains {
+        fn matches(&self, request: &wiremock::Request) -> bool {
+            String::from_utf8_lossy(&request.body).contains(self.0)
+        }
+    }
+
+    // Attempt 1: Album succeeds for Chat A while Telegraph send fails;
+    // individual image files succeed for Chat B while ZIP archive send fails.
+    mock_tg_send_media_group(&tg_server, -100).await;
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendMessage"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "ok": false,
+            "description": "temporary telegraph send failure"
+        })))
+        .mount(&tg_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendDocument"))
+        .and(BodyLossyContains("filename=\"page"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": {"message_id": 50, "date": 1700000000, "chat": {"id": -200, "type": "private"}}
+        })))
+        .mount(&tg_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendDocument"))
+        .and(BodyLossyContains(".zip"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "ok": false,
+            "description": "temporary zip send failure"
+        })))
+        .mount(&tg_server)
+        .await;
+
+    let publish_worker = EhPublishWorker::new(
+        Arc::clone(&repo),
+        make_notifier(&tg_server),
+        make_eh_client(&eh_server),
+        None,
+        Arc::clone(&config),
+    );
+    publish_worker.tick(None).await.unwrap();
+
+    let partial_a = eh_download_queue::Entity::find_by_id(delivery_a.id)
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    let partial_b = eh_download_queue::Entity::find_by_id(delivery_b.id)
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(partial_a.status, DELIVERY_STATUS_WAITING);
+    assert!(partial_a.media_sent_at.is_some());
+    assert!(partial_a.telegraph_sent_at.is_none());
+    assert!(partial_a.archive_sent_at.is_none());
+    assert!(partial_a
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("temporary telegraph send failure"));
+    assert_eq!(partial_b.status, DELIVERY_STATUS_WAITING);
+    assert!(partial_b.media_sent_at.is_some());
+    assert!(partial_b.archive_sent_at.is_none());
+    assert!(partial_b.telegraph_sent_at.is_none());
+    assert!(partial_b
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("temporary zip send failure"));
+
+    // Cleanup maintenance must NOT remove the shared ZIP while Chat B's ZIP is unsent.
+    assert!(
+        run_eh_job_cleanup_maintenance_once(repo.as_ref(), None, 0, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(std::path::Path::new(&shared_zip_path).exists());
+
+    // Attempt 2: only the failed surfaces succeed; media surfaces must NOT resend.
+    eh_download_queue::Entity::update_many()
+        .col_expr(
+            eh_download_queue::Column::NextRetryAt,
+            Expr::value(None::<chrono::NaiveDateTime>),
+        )
+        .filter(eh_download_queue::Column::Id.is_in([delivery_a.id, delivery_b.id]))
+        .exec(repo.db())
+        .await
+        .unwrap();
+
+    tg_server.reset().await;
+    mock_tg_send_message(&tg_server).await;
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendDocument"))
+        .and(BodyLossyContains(".zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": {"message_id": 60, "date": 1700000000, "chat": {"id": -200, "type": "private"}}
+        })))
+        .mount(&tg_server)
+        .await;
+
+    publish_worker.tick(None).await.unwrap();
+
+    let retry_requests = tg_server.received_requests().await.unwrap();
+    assert_eq!(
+        retry_requests
+            .iter()
+            .filter(|req| req.url.path().ends_with("/SendMediaGroup"))
+            .count(),
+        0,
+        "retry must not duplicate already-sent Album surface"
+    );
+    assert_eq!(
+        retry_requests
+            .iter()
+            .filter(|req| req.url.path().ends_with("/SendMessage"))
+            .count(),
+        1
+    );
+    let retry_doc_requests: Vec<_> = retry_requests
+        .iter()
+        .filter(|req| req.url.path().ends_with("/SendDocument"))
+        .collect();
+    assert_eq!(
+        retry_doc_requests.len(),
+        1,
+        "retry must send only the missing ZIP archive and never duplicate File sends"
+    );
+    assert!(String::from_utf8_lossy(&retry_doc_requests[0].body).contains(".zip"));
+
+    let done_a = eh_download_queue::Entity::find_by_id(delivery_a.id)
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    let done_b = eh_download_queue::Entity::find_by_id(delivery_b.id)
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done_a.status, STATUS_DONE);
+    assert!(done_a.media_sent_at.is_some());
+    assert!(done_a.telegraph_sent_at.is_some());
+    assert!(done_a.archive_sent_at.is_none());
+    assert_eq!(done_b.status, STATUS_DONE);
+    assert!(done_b.media_sent_at.is_some());
+    assert!(done_b.archive_sent_at.is_some());
+    assert!(done_b.telegraph_sent_at.is_none());
+
+    let ledger_a = eh_gallery_push_ledger::Entity::find()
+        .filter(eh_gallery_push_ledger::Column::ChatId.eq(-100))
+        .filter(eh_gallery_push_ledger::Column::Gid.eq(gid as i64))
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ledger_a.media_sent_at.is_some());
+    assert!(ledger_a.telegraph_sent_at.is_some());
+    assert!(ledger_a.archive_sent_at.is_none());
+
+    let ledger_b = eh_gallery_push_ledger::Entity::find()
+        .filter(eh_gallery_push_ledger::Column::ChatId.eq(-200))
+        .filter(eh_gallery_push_ledger::Column::Gid.eq(gid as i64))
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ledger_b.media_sent_at.is_some());
+    assert!(ledger_b.archive_sent_at.is_some());
+    assert!(ledger_b.telegraph_sent_at.is_none());
+
+    // Now that all surfaces for all consumers finished, cleanup retires the job and deletes the ZIP.
+    let settled_job = job_for_delivery(&repo, &done_a).await;
+    assert_eq!(settled_job.status, JOB_STATUS_RETIRED);
+    assert_eq!(settled_job.cleanup_status, CLEANUP_STATUS_PENDING);
+    assert_eq!(
+        run_eh_job_cleanup_maintenance_once(repo.as_ref(), None, 0, false)
+            .await
+            .unwrap(),
+        Some(EhCleanupFinalizeOutcome::CleanRetired)
+    );
+    assert!(!std::path::Path::new(&shared_zip_path).exists());
+}
+
+#[tokio::test]
+async fn single_page_gallery_follows_single_photo_and_file_without_telegraph_upload() {
+    let repo = Arc::new(tests_helpers::setup_test_db().await.unwrap());
+    setup_chat(&repo, -100, true).await;
+
+    let task = repo
+        .get_or_create_task(TaskType::Ehentai, "eh:artist:single-page".to_string(), None)
+        .await
+        .unwrap();
+    let sub = repo
+        .upsert_subscription(
+            -100,
+            task.id,
+            crate::db::types::TagFilter::default(),
+            None,
+            crate::db::types::DeliveryPreference::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = make_config();
+    cfg.default_single = vec![SingleDelivery::Photo, SingleDelivery::File];
+    cfg.default_multi = vec![MultiDelivery::Zip, MultiDelivery::Telegraph];
+    let config = Arc::new(cfg);
+
+    let eh_server = MockServer::start().await;
+    let tg_server = MockServer::start().await;
+    let temp = tempfile::tempdir().unwrap();
+    let gid = 97_202_u64;
+    let token = "abcd972020";
+    let gallery = EhGallery {
+        gid,
+        token: token.to_string(),
+        title: "Single Page Illustration".to_string(),
+        title_jpn: None,
+        category: "Image Set".to_string(),
+        thumb: "https://ehgt.org/t/97202.jpg".to_string(),
+        uploader: "tester".to_string(),
+        posted: 1_700_000_200,
+        filecount: 1,
+        filesize: 512,
+        expunged: false,
+        rating: 4.8,
+        tags: vec!["artist:single-page".to_string()],
+    };
+
+    let engine = EhEngine::new(
+        Arc::clone(&repo),
+        make_eh_client(&eh_server),
+        Arc::clone(&config),
+        true,
+        60,
+    );
+    engine
+        .process_eh_sub_with_slots(&sub, std::slice::from_ref(&gallery), 3)
+        .await
+        .unwrap();
+
+    let delivery = eh_download_queue::Entity::find()
+        .filter(eh_download_queue::Column::ChatId.eq(-100))
+        .filter(eh_download_queue::Column::Gid.eq(gid as i64))
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !delivery.telegraph,
+        "1-page gallery must not request Telegraph upload"
+    );
+    let job = job_for_delivery(&repo, &delivery).await;
+    assert!(!job.telegraph_required);
+
+    let source_zip = temp.path().join("source-single.zip");
+    create_test_zip(&source_zip, 1);
+    let download_url = format!("{}/archive/{gid}/0", eh_server.uri());
+    mock_archiver(
+        &eh_server,
+        gid,
+        token,
+        ArchiverPage {
+            keyed: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    mock_eh_archiver_post(&eh_server, &download_url).await;
+    mock_eh_archive_download(
+        &eh_server,
+        &format!("/archive/{gid}/0"),
+        std::fs::read(&source_zip).unwrap(),
+    )
+    .await;
+
+    EhDownloadWorker::new(
+        Arc::clone(&repo),
+        make_eh_client(&eh_server),
+        Arc::clone(&config),
+        temp.path().to_path_buf(),
+        Main,
+        None,
+    )
+    .tick()
+    .await
+    .unwrap();
+
+    let downloaded_job = job_for_delivery(&repo, &delivery).await;
+    let shared_zip_path = downloaded_job
+        .zip_path
+        .clone()
+        .expect("downloaded ZIP path");
+    assert_eq!(downloaded_job.status, JOB_STATUS_DOWNLOADED);
+    assert_eq!(
+        downloaded_job.telegraph_status,
+        TELEGRAPH_STATUS_NOT_REQUIRED
+    );
+
+    // Upload worker must do zero work for a single-page gallery.
+    let uploader = Arc::new(ZipFirstMockUploader::default());
+    let uploaded = EhUploadWorker::new(
+        Arc::clone(&repo),
+        make_notifier(&tg_server),
+        make_telegraph_client(&tg_server),
+        uploader.clone(),
+        None,
+        None,
+        Arc::clone(&config),
+    )
+    .tick()
+    .await
+    .unwrap();
+    assert!(!uploaded);
+    assert_eq!(
+        uploader.zip_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        uploader
+            .image_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    mock_tg_send_photo(&tg_server, -100).await;
+    mock_tg_send_document(&tg_server).await;
+
+    EhPublishWorker::new(
+        Arc::clone(&repo),
+        make_notifier(&tg_server),
+        make_eh_client(&eh_server),
+        None,
+        Arc::clone(&config),
+    )
+    .tick(None)
+    .await
+    .unwrap();
+
+    let requests = tg_server.received_requests().await.unwrap();
+    let photo_requests: Vec<_> = requests
+        .iter()
+        .filter(|req| req.url.path().ends_with("/SendPhoto"))
+        .collect();
+    let doc_requests: Vec<_> = requests
+        .iter()
+        .filter(|req| req.url.path().ends_with("/SendDocument"))
+        .collect();
+    let msg_requests: Vec<_> = requests
+        .iter()
+        .filter(|req| req.url.path().ends_with("/SendMessage"))
+        .collect();
+    assert_eq!(photo_requests.len(), 1);
+    assert_eq!(doc_requests.len(), 1);
+    assert!(msg_requests.is_empty());
+    let doc_body = String::from_utf8_lossy(&doc_requests[0].body);
+    assert!(doc_body.contains("page000.jpg"));
+    assert!(!doc_body.contains(".zip"));
+
+    let done = eh_download_queue::Entity::find_by_id(delivery.id)
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, STATUS_DONE);
+    assert!(done.media_sent_at.is_some());
+    assert!(done.archive_sent_at.is_none());
+    assert!(done.telegraph_sent_at.is_none());
+
+    let ledger = eh_gallery_push_ledger::Entity::find()
+        .filter(eh_gallery_push_ledger::Column::ChatId.eq(-100))
+        .filter(eh_gallery_push_ledger::Column::Gid.eq(gid as i64))
+        .one(repo.db())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ledger.media_sent_at.is_some());
+    assert!(ledger.archive_sent_at.is_none());
+    assert!(ledger.telegraph_sent_at.is_none());
+
+    assert_eq!(
+        run_eh_job_cleanup_maintenance_once(repo.as_ref(), None, 0, true)
+            .await
+            .unwrap(),
+        Some(EhCleanupFinalizeOutcome::CleanRetired)
+    );
+    assert!(!std::path::Path::new(&shared_zip_path).exists());
 }
