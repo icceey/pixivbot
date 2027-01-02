@@ -2,7 +2,7 @@
 members = [".", "migration", "pixiv_client", "booru_client", "eh_client", "media_publish"]
 
 [workspace.package]
-version = "0.3.0"
+version = "1.0.0"
 edition = "2021"
 authors = ["icceey", "Hugefiver <i@iruri.moe>"]
 license = "MIT"

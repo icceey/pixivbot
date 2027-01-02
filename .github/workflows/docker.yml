@@ -46,6 +46,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.determine_version.outputs.version }}
+      major_tag: ${{ steps.validate_version.outputs.major_tag }}
+      minor_tag: ${{ steps.validate_version.outputs.minor_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -66,9 +68,19 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Validate version format
+        id: validate_version
+        shell: bash
         run: |
           VERSION="${{ steps.determine_version.outputs.version }}"
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ "$VERSION" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            MAJOR_TAG="v${BASH_REMATCH[1]}"
+            MINOR_TAG="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            echo "Computed rolling tags: major=$MAJOR_TAG, minor=$MINOR_TAG"
+            {
+              echo "major_tag=$MAJOR_TAG"
+              echo "minor_tag=$MINOR_TAG"
+            } >> "$GITHUB_OUTPUT"
+          else
             echo "Error: Version must be in format vX.Y.Z (e.g., v0.0.1)"
             exit 1
           fi
@@ -211,6 +223,8 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=${{ needs.validate.outputs.version }},enable=${{ inputs.channel == 'stable' }}
+            type=raw,value=${{ needs.validate.outputs.minor_tag }},enable=${{ inputs.channel == 'stable' }}
+            type=raw,value=${{ needs.validate.outputs.major_tag }},enable=${{ inputs.channel == 'stable' }}
             type=raw,value=latest,enable=${{ inputs.channel == 'stable' }}
             type=raw,value=${{ needs.validate.outputs.version }}-${{ inputs.channel }},enable=${{ inputs.channel != 'stable' }}
             type=raw,value=latest-${{ inputs.channel }},enable=${{ inputs.channel != 'stable' }}
