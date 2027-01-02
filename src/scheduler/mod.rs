@@ -20,7 +20,7 @@ pub use eh_engine::{
 pub(crate) use helpers::{get_chat_if_should_notify, wait_for_shutdown};
 pub use name_update_engine::NameUpdateEngine;
 pub use pixiv_tag_engine::PixivTagEngine;
-pub use ranking_engine::RankingEngine;
+pub use ranking_engine::{RankingEngine, RankingEngineConfig};
 pub(crate) use telegraph_publish::TelegraphPublishStage;
 pub use telegraph_publish::{enqueue_rewrite_if_needed, publish_images_to_telegraph};
 pub use telegraph_rewrite_worker::TelegraphRewriteWorker;

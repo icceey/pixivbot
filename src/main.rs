@@ -150,15 +150,15 @@ async fn main() -> Result<()> {
 
     let mut tasks = Vec::new();
     if !*shutdown_rx.borrow() {
-        spawn_pixiv_and_booru_engines(
+        tasks.extend(spawn_pixiv_and_booru_engines(
             &config,
             &repo,
             pixiv_client.as_ref(),
             &notifier,
             &booru_registry,
+            &telegraph,
             &shutdown_rx,
-            &mut tasks,
-        );
+        ));
         if let Some(ref client) = eh_client {
             spawn_eh_workers(
                 &config,
@@ -528,9 +528,10 @@ fn spawn_pixiv_and_booru_engines(
     pixiv_client: Option<&PixivClient>,
     notifier: &Notifier,
     booru_registry: &Arc<BooruSiteRegistry>,
+    telegraph: &TelegraphRuntime,
     shutdown_rx: &watch::Receiver<bool>,
-    tasks: &mut Vec<ManagedTask>,
-) {
+) -> Vec<ManagedTask> {
+    let mut tasks = Vec::new();
     let scheduler_config = &config.scheduler;
 
     if let Some(pixiv_client) = pixiv_client {
@@ -546,21 +547,29 @@ fn spawn_pixiv_and_booru_engines(
             max_retry_count: scheduler_config.max_retry_count,
             image_size: pixiv_config.image_size,
             default_single: pixiv_config.default_single.clone(),
+            default_multi: pixiv_config.default_multi.clone(),
+            telegraph: telegraph.publisher.clone(),
+            rewrite_config: telegraph.rewrite_config.clone(),
         });
-        let ranking_engine = scheduler::RankingEngine::new(
-            Arc::clone(repo),
-            pixiv_client.clone(),
-            notifier.clone(),
-            pixiv_config.ranking_execution_time.clone(),
-            pixiv_config.image_size,
-            pixiv_config.default_single.clone(),
-        );
+        let ranking_engine = scheduler::RankingEngine::new(scheduler::RankingEngineConfig {
+            repo: Arc::clone(repo),
+            pixiv_client: pixiv_client.clone(),
+            notifier: notifier.clone(),
+            execution_time: pixiv_config.ranking_execution_time.clone(),
+            image_size: pixiv_config.image_size,
+            default_single: pixiv_config.default_single.clone(),
+            default_multi: pixiv_config.default_multi.clone(),
+            telegraph: telegraph.publisher.clone(),
+            rewrite_config: telegraph.rewrite_config.clone(),
+        });
         let pixiv_tag_engine = scheduler::PixivTagEngine::new(
             Arc::clone(repo),
             pixiv_client.clone(),
             notifier.clone(),
             scheduler_config.tick_interval_sec,
             pixiv_config,
+            telegraph.publisher.clone(),
+            telegraph.rewrite_config.clone(),
         );
         let name_update_engine = scheduler::NameUpdateEngine::new(
             Arc::clone(repo),
@@ -612,6 +621,8 @@ fn spawn_pixiv_and_booru_engines(
     } else {
         info!("No booru sites configured, skipping booru engine");
     }
+
+    tasks
 }
 
 fn spawn_eh_workers(

@@ -1,21 +1,36 @@
 use crate::bot::notifier::{BatchSendResult, DownloadButtonConfig, Notifier};
-use crate::config::{ImageSize, SingleDelivery};
+use crate::config::delivery::dedup_preserving_order;
+use crate::config::{ImageSize, MultiDelivery, SingleDelivery};
 use crate::db::repo::Repo;
 use crate::db::types::{SubscriptionState, TaskType};
 use crate::pixiv::client::PixivClient;
 use crate::scheduler::helpers::{
-    apply_subscription_tag_filter, deliver_single_static_image, get_chat_if_should_notify,
-    pixiv_single_filename_base, ranking_subscription_state, save_first_message_record,
-    sleep_or_shutdown, RankingContext, INTER_SUBSCRIPTION_DELAY_MS,
+    apply_subscription_tag_filter, deliver_pixiv_multi_static_images, deliver_single_static_image,
+    get_chat_if_should_notify, pixiv_filename_base, ranking_subscription_state,
+    save_first_message_record, sleep_or_shutdown, MultiImageDelivery, RankingContext,
+    INTER_SUBSCRIPTION_DELAY_MS,
 };
 use crate::utils::caption::{build_ranking_caption, build_ranking_title};
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveTime, TimeZone};
+use media_publish::{IpfS3PreviewRewriteConfig, TelegraphPublisher};
 use pixiv_client::Illust;
 use std::sync::Arc;
 use teloxide::prelude::*;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, error, info};
+
+pub struct RankingEngineConfig {
+    pub repo: Arc<Repo>,
+    pub pixiv_client: PixivClient,
+    pub notifier: Notifier,
+    pub execution_time: String,
+    pub image_size: ImageSize,
+    pub default_single: Vec<SingleDelivery>,
+    pub default_multi: Vec<MultiDelivery>,
+    pub telegraph: Option<TelegraphPublisher>,
+    pub rewrite_config: Option<IpfS3PreviewRewriteConfig>,
+}
 
 pub struct RankingEngine {
     repo: Arc<Repo>,
@@ -24,24 +39,23 @@ pub struct RankingEngine {
     execution_time: String,
     image_size: ImageSize,
     default_single: Vec<SingleDelivery>,
+    default_multi: Vec<MultiDelivery>,
+    telegraph: Option<TelegraphPublisher>,
+    rewrite_config: Option<IpfS3PreviewRewriteConfig>,
 }
 
 impl RankingEngine {
-    pub fn new(
-        repo: Arc<Repo>,
-        pixiv_client: PixivClient,
-        notifier: Notifier,
-        execution_time: String,
-        image_size: ImageSize,
-        default_single: Vec<SingleDelivery>,
-    ) -> Self {
+    pub fn new(config: RankingEngineConfig) -> Self {
         Self {
-            repo,
-            pixiv_client,
-            notifier,
-            execution_time,
-            image_size,
-            default_single,
+            repo: config.repo,
+            pixiv_client: config.pixiv_client,
+            notifier: config.notifier,
+            execution_time: config.execution_time,
+            image_size: config.image_size,
+            default_single: config.default_single,
+            default_multi: config.default_multi,
+            telegraph: config.telegraph,
+            rewrite_config: config.rewrite_config,
         }
     }
 
@@ -351,23 +365,22 @@ impl RankingEngine {
             .effective_image_size(self.image_size)
             .to_pixiv_image_size();
         let single_modes = subscription.delivery.effective_single(&self.default_single);
+        let multi_modes =
+            dedup_preserving_order(subscription.delivery.effective_multi(&self.default_multi));
+        let has_multi_page = illusts.iter().any(|illust| {
+            !illust.is_ugoira() && illust.is_multi_page() && illust.meta_pages.len() >= 2
+        });
 
         if illusts.iter().any(|illust| illust.is_ugoira())
             || single_modes != [SingleDelivery::Photo]
+            || (has_multi_page && multi_modes != [MultiDelivery::Album])
         {
             info!(
                 "Ranking push for chat {} requires per-item delivery, sending items individually",
                 chat_id
             );
             return self
-                .send_ranking_illusts_individually(
-                    chat_id,
-                    mode,
-                    chat,
-                    illusts,
-                    effective_size,
-                    single_modes,
-                )
+                .send_ranking_illusts_individually(chat_id, mode, chat, subscription, illusts)
                 .await;
         }
 
@@ -415,10 +428,16 @@ impl RankingEngine {
         chat_id: ChatId,
         mode: &str,
         chat: &crate::db::entities::chats::Model,
+        subscription: &crate::db::entities::subscriptions::Model,
         illusts: &[&Illust],
-        image_size: pixiv_client::ImageSize,
-        single_modes: &[SingleDelivery],
     ) -> Result<BatchSendResult> {
+        let image_size = subscription
+            .delivery
+            .effective_image_size(self.image_size)
+            .to_pixiv_image_size();
+        let single_modes = subscription.delivery.effective_single(&self.default_single);
+        let multi_modes =
+            dedup_preserving_order(subscription.delivery.effective_multi(&self.default_multi));
         let title = build_ranking_title(mode, illusts.len());
         let sensitive_tags = &chat.sensitive_tags;
         let mut succeeded_indices = Vec::new();
@@ -460,6 +479,36 @@ impl RankingEngine {
                         None
                     }
                 }
+            } else if illust.is_multi_page() && illust.meta_pages.len() >= 2 {
+                let outcome = deliver_pixiv_multi_static_images(
+                    &self.repo,
+                    &self.notifier,
+                    &MultiImageDelivery {
+                        chat_id,
+                        illust,
+                        caption: &caption,
+                        has_spoiler,
+                        download_config: &DownloadButtonConfig::default(),
+                        preview_size: image_size,
+                        modes: &multi_modes,
+                        telegraph: self.telegraph.as_ref(),
+                        rewrite_config: self.rewrite_config.as_ref(),
+                    },
+                )
+                .await;
+                if outcome.complete {
+                    outcome.first_message_id
+                } else {
+                    save_first_message_record(
+                        &self.repo,
+                        chat_id,
+                        subscription.id,
+                        outcome.first_message_id,
+                        Some(illust.id as i64),
+                    )
+                    .await;
+                    None
+                }
             } else {
                 let preview_url = illust
                     .get_all_image_urls_with_size(image_size)
@@ -471,7 +520,7 @@ impl RankingEngine {
                     .first()
                     .cloned()
                     .unwrap_or_else(|| preview_url.clone());
-                let filename_base = pixiv_single_filename_base(illust);
+                let filename_base = pixiv_filename_base(illust);
 
                 deliver_single_static_image(
                     &self.notifier,

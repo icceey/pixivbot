@@ -1,5 +1,5 @@
 use crate::bot::notifier::Notifier;
-use crate::config::{ImageSize, PixivConfig, SingleDelivery};
+use crate::config::{ImageSize, MultiDelivery, PixivConfig, SingleDelivery};
 use crate::db::entities::{chats, subscriptions, tasks};
 use crate::db::repo::pixiv_tag::{TagDelivery, TagScan};
 use crate::db::repo::Repo;
@@ -7,10 +7,11 @@ use crate::db::types::{PixivTagFilter, TaskType};
 use crate::pixiv::client::{PixivClient, SEARCH_TIMEZONE};
 use crate::scheduler::helpers::{
     apply_subscription_tag_filter, get_chat_if_should_notify, process_illust_push,
-    wait_for_shutdown, PushResult, INTER_SUBSCRIPTION_DELAY_MS,
+    wait_for_shutdown, PixivDeliveryContext, PushResult, INTER_SUBSCRIPTION_DELAY_MS,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Days, Local, NaiveDate, TimeZone, Utc};
+use media_publish::{IpfS3PreviewRewriteConfig, TelegraphPublisher};
 use pixiv_client::Illust;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -33,6 +34,9 @@ pub struct PixivTagEngine {
     max_interval_sec: i64,
     image_size: ImageSize,
     default_single: Vec<SingleDelivery>,
+    default_multi: Vec<MultiDelivery>,
+    telegraph: Option<TelegraphPublisher>,
+    rewrite_config: Option<IpfS3PreviewRewriteConfig>,
 }
 
 impl PixivTagEngine {
@@ -42,6 +46,8 @@ impl PixivTagEngine {
         notifier: Notifier,
         tick_interval_sec: u64,
         config: &PixivConfig,
+        telegraph: Option<TelegraphPublisher>,
+        rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     ) -> Self {
         Self {
             repo,
@@ -56,6 +62,9 @@ impl PixivTagEngine {
             max_interval_sec: i64::from(config.tag_scan_max_interval_minutes) * 60,
             image_size: config.image_size,
             default_single: config.default_single.clone(),
+            default_multi: config.default_multi.clone(),
+            telegraph,
+            rewrite_config,
         }
     }
 
@@ -307,6 +316,13 @@ impl PixivTagEngine {
             self.repo.delete_pixiv_tag_delivery(&delivery).await?;
             return Ok(());
         }
+        let delivery_ctx = PixivDeliveryContext {
+            default_image_size: self.image_size,
+            default_single: &self.default_single,
+            default_multi: &self.default_multi,
+            telegraph: self.telegraph.as_ref(),
+            rewrite_config: self.rewrite_config.as_ref(),
+        };
         let result = process_illust_push(
             &self.repo,
             &self.notifier,
@@ -314,8 +330,7 @@ impl PixivTagEngine {
             chat,
             &illust,
             sub,
-            self.image_size,
-            &self.default_single,
+            &delivery_ctx,
         )
         .await;
         let done = match result {

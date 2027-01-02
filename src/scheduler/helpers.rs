@@ -1,7 +1,8 @@
 use crate::bot::notifier::{
     BatchSendResult, ContinuationNumbering, DownloadButtonConfig, Notifier,
 };
-use crate::config::{ImageSize, SingleDelivery};
+use crate::config::delivery::dedup_preserving_order;
+use crate::config::{ImageSize, MultiDelivery, SingleDelivery};
 use crate::db::entities::{chats, subscriptions};
 use crate::db::repo::Repo;
 use crate::db::types::{
@@ -9,10 +10,15 @@ use crate::db::types::{
     TagFilter,
 };
 use crate::pixiv::client::PixivClient;
+use crate::scheduler::telegraph_publish::{enqueue_rewrite_if_needed, publish_images_to_telegraph};
 use crate::utils::{caption, sensitive};
 use anyhow::{Context, Result};
+use media_publish::{IpfS3PreviewRewriteConfig, TelegraphPublisher};
 use pixiv_client::Illust;
+use std::io;
+use std::path::PathBuf;
 use teloxide::prelude::*;
+use tempfile::NamedTempFile;
 use tracing::{info, warn};
 
 pub const INTER_SUBSCRIPTION_DELAY_MS: u64 = 2000;
@@ -165,13 +171,344 @@ pub async fn get_chat_if_should_notify(
     }
 }
 
-pub(crate) fn pixiv_single_filename_base(illust: &Illust) -> String {
+pub struct PixivDeliveryContext<'a> {
+    pub default_image_size: ImageSize,
+    pub default_single: &'a [SingleDelivery],
+    pub default_multi: &'a [MultiDelivery],
+    pub telegraph: Option<&'a TelegraphPublisher>,
+    pub rewrite_config: Option<&'a IpfS3PreviewRewriteConfig>,
+}
+
+pub(crate) struct MultiImageDelivery<'a> {
+    pub chat_id: ChatId,
+    pub illust: &'a Illust,
+    pub caption: &'a str,
+    pub has_spoiler: bool,
+    pub download_config: &'a DownloadButtonConfig,
+    pub preview_size: pixiv_client::ImageSize,
+    pub modes: &'a [MultiDelivery],
+    pub telegraph: Option<&'a TelegraphPublisher>,
+    pub rewrite_config: Option<&'a IpfS3PreviewRewriteConfig>,
+}
+
+pub(crate) struct MultiDeliveryOutcome {
+    pub complete: bool,
+    pub first_message_id: Option<i32>,
+}
+
+pub(crate) fn pixiv_filename_base(illust: &Illust) -> String {
     let sanitized = crate::bot::sanitize_filename(&illust.title);
     let trimmed: String = sanitized.trim().chars().take(60).collect();
     if trimmed.is_empty() {
         format!("pixiv_{}", illust.id)
     } else {
         format!("{trimmed}_{}", illust.id)
+    }
+}
+
+fn pixiv_telegraph_title(illust: &Illust) -> String {
+    let trimmed = illust.title.trim();
+    let raw = if trimmed.is_empty() {
+        format!("Pixiv {} by {}", illust.id, illust.user.name)
+    } else {
+        format!("{trimmed} - {} ({})", illust.user.name, illust.id)
+    };
+    raw.chars().take(200).collect()
+}
+
+async fn create_pixiv_zip(files: &[(PathBuf, String)]) -> Result<NamedTempFile> {
+    let files = files.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut archive = tempfile::Builder::new()
+            .prefix("pixivbot_pixiv_")
+            .suffix(".zip")
+            .tempfile()
+            .context("Failed to create Pixiv ZIP temporary file")?;
+        {
+            let mut zip = zip::ZipWriter::new(archive.as_file_mut());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (path, filename) in files {
+                zip.start_file(&filename, options)
+                    .with_context(|| format!("Failed to add {filename} to Pixiv ZIP"))?;
+                let mut source = std::fs::File::open(&path)
+                    .with_context(|| format!("Failed to open Pixiv image {filename}"))?;
+                io::copy(&mut source, &mut zip)
+                    .with_context(|| format!("Failed to write {filename} to Pixiv ZIP"))?;
+            }
+            zip.finish().context("Failed to finalize Pixiv ZIP")?;
+        }
+        Ok::<_, anyhow::Error>(archive)
+    })
+    .await
+    .context("Pixiv ZIP task panicked")?
+}
+
+/// Deliver a multi-page static Pixiv illustration across any non-empty combination
+/// of `album`, `file`, `zip`, and `telegraph` in the requested order.
+pub(crate) async fn deliver_pixiv_multi_static_images(
+    repo: &Repo,
+    notifier: &Notifier,
+    req: &MultiImageDelivery<'_>,
+) -> MultiDeliveryOutcome {
+    let has_telegraph_request = req.modes.contains(&MultiDelivery::Telegraph);
+    let telegraph_publisher = if has_telegraph_request {
+        match req.telegraph {
+            Some(publisher) => Some(publisher),
+            None => {
+                warn!(
+                    "Skipping Telegraph delivery for Pixiv illust {} in chat {}: Telegraph is not configured",
+                    req.illust.id, req.chat_id
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let has_active_surface = req
+        .modes
+        .iter()
+        .any(|&mode| mode != MultiDelivery::Telegraph || telegraph_publisher.is_some());
+    if !has_active_surface {
+        return MultiDeliveryOutcome {
+            complete: false,
+            first_message_id: None,
+        };
+    }
+
+    let needs_originals = req.modes.iter().any(|&mode| {
+        matches!(mode, MultiDelivery::File | MultiDelivery::Zip)
+            || (mode == MultiDelivery::Telegraph && telegraph_publisher.is_some())
+    });
+
+    let filename_base = pixiv_filename_base(req.illust);
+    let downloaded_files: Vec<(PathBuf, String)> = if needs_originals {
+        let original_urls = req.illust.get_all_image_urls();
+        if original_urls.is_empty() {
+            warn!(
+                "Pixiv illust {} has no original image URLs for multi-image delivery",
+                req.illust.id
+            );
+            return MultiDeliveryOutcome {
+                complete: false,
+                first_message_id: None,
+            };
+        }
+        let paths = match notifier.get_downloader().download_all(&original_urls).await {
+            Ok(paths) => paths,
+            Err(e) => {
+                warn!(
+                    "Failed to download original images for Pixiv illust {} in chat {}: {:#}",
+                    req.illust.id, req.chat_id, e
+                );
+                return MultiDeliveryOutcome {
+                    complete: false,
+                    first_message_id: None,
+                };
+            }
+        };
+        paths
+            .into_iter()
+            .zip(original_urls.iter())
+            .enumerate()
+            .map(|(idx, (path, url))| {
+                let ext = image_ext_from_url(url, "jpg");
+                let filename = format!("{filename_base}_p{idx}.{ext}");
+                (path, filename)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Prepare Telegraph page and local ZIP before sending any Telegram messages
+    // so a retryable upload/archive error does not duplicate earlier surfaces.
+    let mut telegraph_page = if let Some(publisher) = telegraph_publisher {
+        let title = pixiv_telegraph_title(req.illust);
+        match publish_images_to_telegraph(publisher, req.rewrite_config, &title, &downloaded_files)
+            .await
+        {
+            Ok(page) => Some(page),
+            Err(e) => {
+                warn!(
+                    "Failed to publish Pixiv illust {} to Telegraph for chat {}: {:#}",
+                    req.illust.id, req.chat_id, e
+                );
+                return MultiDeliveryOutcome {
+                    complete: false,
+                    first_message_id: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    let archive = if req.modes.contains(&MultiDelivery::Zip) {
+        match create_pixiv_zip(&downloaded_files).await {
+            Ok(archive) => Some(archive),
+            Err(e) => {
+                warn!(
+                    "Failed to create ZIP for Pixiv illust {} in chat {}: {:#}",
+                    req.illust.id, req.chat_id, e
+                );
+                return MultiDeliveryOutcome {
+                    complete: false,
+                    first_message_id: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut first_message_id: Option<i32> = None;
+    let mut sent_any = false;
+    let mut all_succeeded = true;
+
+    for &surface in req.modes {
+        match surface {
+            MultiDelivery::Album => {
+                let preview_urls = req.illust.get_all_image_urls_with_size(req.preview_size);
+                let result = notifier
+                    .notify_with_images(
+                        req.chat_id,
+                        &preview_urls,
+                        Some(req.caption),
+                        req.has_spoiler,
+                        req.download_config,
+                        None,
+                    )
+                    .await;
+                if first_message_id.is_none() {
+                    first_message_id = result.first_message_id;
+                }
+                if !result.is_complete_success() {
+                    warn!(
+                        "Album delivery failed for Pixiv illust {} in chat {} ({}/{} failed)",
+                        req.illust.id,
+                        req.chat_id,
+                        result.failed_indices.len(),
+                        preview_urls.len()
+                    );
+                    all_succeeded = false;
+                    break;
+                }
+                sent_any = true;
+            }
+            MultiDelivery::File => {
+                let mut file_failed = false;
+                for (idx, (path, filename)) in downloaded_files.iter().enumerate() {
+                    let doc_caption = (idx == 0).then_some(req.caption);
+                    let silent = first_message_id.is_some() || idx > 0;
+                    match notifier
+                        .send_document(req.chat_id, path, filename, doc_caption, silent)
+                        .await
+                    {
+                        Ok(msg_id) => {
+                            if first_message_id.is_none() {
+                                first_message_id = Some(msg_id);
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                "File delivery failed on page {}/{} ('{}') for Pixiv illust {} in chat {}: {:#}",
+                                idx + 1,
+                                downloaded_files.len(),
+                                filename,
+                                req.illust.id,
+                                req.chat_id,
+                                e
+                            );
+                            file_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if file_failed {
+                    all_succeeded = false;
+                    break;
+                }
+                sent_any = true;
+            }
+            MultiDelivery::Zip => {
+                let archive = archive
+                    .as_ref()
+                    .expect("ZIP archive prepared for Zip surface");
+                let zip_filename = format!("{filename_base}.zip");
+                let silent = first_message_id.is_some();
+                match notifier
+                    .send_document(
+                        req.chat_id,
+                        archive.path(),
+                        &zip_filename,
+                        Some(req.caption),
+                        silent,
+                    )
+                    .await
+                {
+                    Ok(msg_id) => {
+                        if first_message_id.is_none() {
+                            first_message_id = Some(msg_id);
+                        }
+                        sent_any = true;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "ZIP delivery failed for Pixiv illust {} in chat {}: {:#}",
+                            req.illust.id, req.chat_id, e
+                        );
+                        all_succeeded = false;
+                        break;
+                    }
+                }
+            }
+            MultiDelivery::Telegraph => {
+                let Some(page) = telegraph_page.take() else {
+                    continue;
+                };
+                let link_text = format!(
+                    "{}\n\n📖 [Telegraph 在线阅读]({})",
+                    req.caption,
+                    teloxide::utils::markdown::escape_link_url(&page.first_page_url),
+                );
+                let silent = first_message_id.is_some();
+                match notifier.send_text(req.chat_id, &link_text, silent).await {
+                    Ok(msg_id) => {
+                        if first_message_id.is_none() {
+                            first_message_id = Some(msg_id);
+                        }
+                        sent_any = true;
+                        enqueue_rewrite_if_needed(repo, page.rewrite_data, req.rewrite_config)
+                            .await;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Telegraph link delivery failed for Pixiv illust {} in chat {}: {:#}",
+                            req.illust.id, req.chat_id, e
+                        );
+                        all_succeeded = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(archive) = archive {
+        if let Err(e) = archive.close() {
+            warn!(
+                "Failed to remove temporary ZIP for Pixiv illust {}: {:#}",
+                req.illust.id, e
+            );
+        }
+    }
+
+    MultiDeliveryOutcome {
+        complete: all_succeeded && sent_any,
+        first_message_id,
     }
 }
 
@@ -271,7 +608,6 @@ pub(crate) async fn deliver_single_static_image(
 }
 
 /// Send a work with per-chat deduplication and batch checkpoints.
-#[allow(clippy::too_many_arguments)]
 pub async fn process_illust_push(
     repo: &Repo,
     notifier: &Notifier,
@@ -279,8 +615,7 @@ pub async fn process_illust_push(
     chat: &chats::Model,
     illust: &Illust,
     subscription: &subscriptions::Model,
-    default_image_size: ImageSize,
-    default_single: &[SingleDelivery],
+    delivery: &PixivDeliveryContext<'_>,
 ) -> Result<PushResult> {
     let _guard = repo.lock_pixiv_push(chat.id).await;
     let progress = repo.begin_pixiv_push(chat.id, illust).await?;
@@ -326,7 +661,7 @@ pub async fn process_illust_push(
     let chat_id = ChatId(chat.id);
     let effective_image_size = subscription
         .delivery
-        .effective_image_size(default_image_size)
+        .effective_image_size(delivery.default_image_size)
         .to_pixiv_image_size();
     let all_urls = illust.get_all_image_urls_with_size(effective_image_size);
     let total_pages = all_urls.len();
@@ -349,8 +684,10 @@ pub async fn process_illust_push(
             .next()
             .unwrap_or_else(|| all_urls[0].clone());
         let caption_text = caption::build_illust_caption(illust);
-        let filename_base = pixiv_single_filename_base(illust);
-        let single_modes = subscription.delivery.effective_single(default_single);
+        let filename_base = pixiv_filename_base(illust);
+        let single_modes = subscription
+            .delivery
+            .effective_single(delivery.default_single);
         let Some(message_id) = deliver_single_static_image(
             notifier,
             chat_id,
@@ -375,6 +712,56 @@ pub async fn process_illust_push(
             &[0],
             true,
             Some((subscription.id, message_id)),
+        )
+        .await?;
+        return Ok(PushResult::Success {
+            illust_id: illust.id,
+        });
+    }
+
+    let effective_multi = dedup_preserving_order(
+        subscription
+            .delivery
+            .effective_multi(delivery.default_multi),
+    );
+    if effective_multi != [MultiDelivery::Album] {
+        let caption_text = caption::build_illust_caption(illust);
+        let outcome = deliver_pixiv_multi_static_images(
+            repo,
+            notifier,
+            &MultiImageDelivery {
+                chat_id,
+                illust,
+                caption: &caption_text,
+                has_spoiler,
+                download_config: &download_config,
+                preview_size: effective_image_size,
+                modes: &effective_multi,
+                telegraph: delivery.telegraph,
+                rewrite_config: delivery.rewrite_config,
+            },
+        )
+        .await;
+        if !outcome.complete {
+            save_first_message_record(
+                repo,
+                chat_id,
+                subscription.id,
+                outcome.first_message_id,
+                Some(illust.id as i64),
+            )
+            .await;
+            return Ok(PushResult::Failure {
+                illust_id: illust.id,
+            });
+        }
+        repo.save_pixiv_push_progress(
+            chat.id,
+            illust.id,
+            published_at,
+            &[],
+            true,
+            outcome.first_message_id.map(|id| (subscription.id, id)),
         )
         .await?;
         return Ok(PushResult::Success {

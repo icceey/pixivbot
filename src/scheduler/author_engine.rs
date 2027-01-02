@@ -1,14 +1,16 @@
 use crate::bot::notifier::Notifier;
-use crate::config::{ImageSize, SingleDelivery};
+use crate::config::{ImageSize, MultiDelivery, SingleDelivery};
 use crate::db::repo::Repo;
 use crate::db::types::{AuthorState, PendingIllust, SubscriptionState, TaskType};
 use crate::pixiv::client::PixivClient;
 use crate::scheduler::helpers::{
     apply_subscription_tag_filter, author_subscription_state, get_chat_if_should_notify,
-    process_illust_push, wait_for_shutdown, AuthorContext, PushResult, INTER_SUBSCRIPTION_DELAY_MS,
+    process_illust_push, wait_for_shutdown, AuthorContext, PixivDeliveryContext, PushResult,
+    INTER_SUBSCRIPTION_DELAY_MS,
 };
 use anyhow::{Context, Result};
 use chrono::Local;
+use media_publish::{IpfS3PreviewRewriteConfig, TelegraphPublisher};
 use pixiv_client::Illust;
 use rand::RngExt;
 use std::sync::Arc;
@@ -27,6 +29,9 @@ pub struct AuthorEngineConfig {
     pub max_retry_count: i32,
     pub image_size: ImageSize,
     pub default_single: Vec<SingleDelivery>,
+    pub default_multi: Vec<MultiDelivery>,
+    pub telegraph: Option<TelegraphPublisher>,
+    pub rewrite_config: Option<IpfS3PreviewRewriteConfig>,
 }
 
 pub struct AuthorEngine {
@@ -39,6 +44,9 @@ pub struct AuthorEngine {
     max_retry_count: i32,
     image_size: ImageSize,
     default_single: Vec<SingleDelivery>,
+    default_multi: Vec<MultiDelivery>,
+    telegraph: Option<TelegraphPublisher>,
+    rewrite_config: Option<IpfS3PreviewRewriteConfig>,
 }
 
 impl AuthorEngine {
@@ -54,6 +62,19 @@ impl AuthorEngine {
             max_retry_count: config.max_retry_count.min(i32::from(u8::MAX)),
             image_size: config.image_size,
             default_single: config.default_single,
+            default_multi: config.default_multi,
+            telegraph: config.telegraph,
+            rewrite_config: config.rewrite_config,
+        }
+    }
+
+    fn delivery_context(&self) -> PixivDeliveryContext<'_> {
+        PixivDeliveryContext {
+            default_image_size: self.image_size,
+            default_single: &self.default_single,
+            default_multi: &self.default_multi,
+            telegraph: self.telegraph.as_ref(),
+            rewrite_config: self.rewrite_config.as_ref(),
         }
     }
 
@@ -353,6 +374,7 @@ impl AuthorEngine {
             self.max_retry_count
         );
 
+        let delivery = self.delivery_context();
         let push_result = process_illust_push(
             &self.repo,
             &self.notifier,
@@ -360,8 +382,7 @@ impl AuthorEngine {
             &ctx.chat,
             illust,
             ctx.subscription,
-            self.image_size,
-            &self.default_single,
+            &delivery,
         )
         .await?;
 
@@ -420,6 +441,7 @@ impl AuthorEngine {
             .expect("filtered_illusts is not empty");
 
         // Push this single illust
+        let delivery = self.delivery_context();
         let push_result = process_illust_push(
             &self.repo,
             &self.notifier,
@@ -427,8 +449,7 @@ impl AuthorEngine {
             &ctx.chat,
             illust,
             ctx.subscription,
-            self.image_size,
-            &self.default_single,
+            &delivery,
         )
         .await?;
 
