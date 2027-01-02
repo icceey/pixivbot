@@ -4,8 +4,8 @@ use crate::db::types::TaskType;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
 use sea_orm::{
-    sea_query::OnConflict, ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    sea_query::OnConflict, ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
 };
 
 impl Repo {
@@ -129,11 +129,20 @@ impl Repo {
             .context("Failed to update task author_name")
     }
 
-    pub async fn delete_task(&self, task_id: i32) -> Result<()> {
-        tasks::Entity::delete_by_id(task_id)
-            .exec(&self.db)
+    /// Atomically delete `task_id` only if no subscriptions still reference it.
+    ///
+    /// Prevents a TOCTOU race with `subscriptions.task_id ON DELETE CASCADE` when
+    /// another chat subscribes to the task concurrently.
+    pub async fn delete_task_if_orphaned(&self, task_id: i32) -> Result<bool> {
+        let result = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "DELETE FROM tasks WHERE id = ? AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE task_id = ?)",
+                [task_id.into(), task_id.into()],
+            ))
             .await
-            .context("Failed to delete task")?;
-        Ok(())
+            .context("Failed to delete orphaned task")?;
+        Ok(result.rows_affected() > 0)
     }
 }

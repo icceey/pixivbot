@@ -4,6 +4,7 @@ use super::download::{
     args_have_bare_pixiv_ids_outside_eh_urls, classify_eh_download_input,
     extract_eh_galleries_from_input, EhDownloadInput,
 };
+use super::subscription::looks_like_option_token;
 use crate::bot::notifier::ThrottledBot;
 use crate::bot::BotHandler;
 use crate::config::delivery::dedup_preserving_order;
@@ -267,6 +268,39 @@ impl BotHandler {
             )
             .await?
         {
+            return Ok(());
+        }
+
+        if let Some(bad_opt) = remaining_args
+            .split_whitespace()
+            .find(|token| looks_like_option_token(token))
+        {
+            let key = bad_opt.split(['=', '>', '<']).next().unwrap_or(bad_opt);
+            let message = if key.eq_ignore_ascii_case("telegraph") {
+                "❌ <code>telegraph=</code> 已在 v1.0 移除，请改用 <code>out=tg</code> / <code>out=zip,tg</code> 或直接使用 <code>/telegraph</code>\n示例：<code>/download &lt;链接&gt; out=zip,tg</code>".to_string()
+            } else if key.eq_ignore_ascii_case("limit") {
+                let cmd = if is_telegraph_cmd {
+                    "/telegraph"
+                } else {
+                    "/download"
+                };
+                format!(
+                    "❌ <code>limit=N</code> 只适用于 Pixiv 日期榜单集合链接\n示例：<code>{cmd} https://www.pixiv.net/ranking.php?mode=daily&amp;date=20260101 limit=50</code>"
+                )
+            } else if is_telegraph_cmd {
+                format!(
+                    "❌ 无法识别的参数 <code>{}</code>（<code>/telegraph</code> 仅支持链接/ID，日期榜可额外指定 <code>limit=N</code>）",
+                    html::escape(bad_opt)
+                )
+            } else {
+                format!(
+                    "❌ 无法识别的参数 <code>{}</code>（<code>/download</code> 仅支持 <code>out=photo,file,album,zip,tg</code>，日期榜可额外指定 <code>limit=N</code>）",
+                    html::escape(bad_opt)
+                )
+            };
+            bot.send_message(chat_id, message)
+                .parse_mode(ParseMode::Html)
+                .await?;
             return Ok(());
         }
 

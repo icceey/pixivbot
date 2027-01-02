@@ -279,14 +279,6 @@ impl Repo {
         Ok(result.rows_affected == 1)
     }
 
-    pub async fn count_subscriptions_for_task(&self, task_id: i32) -> Result<u64> {
-        subscriptions::Entity::find()
-            .filter(subscriptions::Column::TaskId.eq(task_id))
-            .count(&self.db)
-            .await
-            .context("Failed to count subscriptions for task")
-    }
-
     pub async fn update_subscription_latest_data(
         &self,
         subscription_id: i32,
@@ -504,6 +496,7 @@ mod tests {
                     min_views: None,
                     min_bookmarks: None,
                     min_bookmark_rate: Some(0.15),
+                    min_bookmark_rate_strict: false,
                     max_pages: None,
                 })),
                 DeliveryPreference::default(),
@@ -562,6 +555,7 @@ mod tests {
                 min_bookmarks: None,
                 min_views: Some(3000),
                 min_bookmark_rate: Some(0.15),
+                min_bookmark_rate_strict: false,
                 max_pages: Some(10),
             })
         );

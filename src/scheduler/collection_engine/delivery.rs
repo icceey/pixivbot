@@ -2,16 +2,15 @@ use super::CollectionEngine;
 use crate::bot::sanitize_filename;
 use crate::config::MultiDelivery;
 use crate::db::repo::collection_jobs::{CollectionRetryStage, Model};
+use crate::scheduler::helpers::create_temp_zip;
 use crate::scheduler::{
     enqueue_rewrite_if_needed, publish_images_to_telegraph, TelegraphPublishStage,
 };
 use crate::utils::caption::MAX_PER_GROUP;
 use anyhow::{Context, Result};
-use std::io;
 use std::path::PathBuf;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto};
-use tempfile::NamedTempFile;
 use tracing::warn;
 
 impl CollectionEngine {
@@ -36,7 +35,7 @@ impl CollectionEngine {
 
         let archive = if outputs.contains(&MultiDelivery::Zip) {
             Some(
-                create_collection_zip(files)
+                create_temp_zip("pixivbot_collection_", files)
                     .await
                     .context(CollectionRetryStage::Preparing)?,
             )
@@ -220,32 +219,4 @@ impl CollectionEngine {
         }
         Ok(())
     }
-}
-
-async fn create_collection_zip(files: &[(PathBuf, String)]) -> Result<NamedTempFile> {
-    let files = files.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let mut archive = tempfile::Builder::new()
-            .prefix("pixivbot_collection_")
-            .suffix(".zip")
-            .tempfile()
-            .context("Failed to create collection ZIP temporary file")?;
-        {
-            let mut zip = zip::ZipWriter::new(archive.as_file_mut());
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            for (path, filename) in files {
-                zip.start_file(&filename, options)
-                    .with_context(|| format!("Failed to add {filename} to collection ZIP"))?;
-                let mut source = std::fs::File::open(&path)
-                    .with_context(|| format!("Failed to open collection image {filename}"))?;
-                io::copy(&mut source, &mut zip)
-                    .with_context(|| format!("Failed to write {filename} to collection ZIP"))?;
-            }
-            zip.finish().context("Failed to finalize collection ZIP")?;
-        }
-        Ok::<_, anyhow::Error>(archive)
-    })
-    .await
-    .context("Collection ZIP task panicked")?
 }

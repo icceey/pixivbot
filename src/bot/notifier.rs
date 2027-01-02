@@ -40,6 +40,7 @@ impl Notifier {
     }
 
     /// 发送多张图片（共享文案）
+    #[allow(clippy::too_many_arguments)]
     pub async fn notify_with_images(
         &self,
         chat_id: ChatId,
@@ -48,6 +49,7 @@ impl Notifier {
         has_spoiler: bool,
         download_config: &DownloadButtonConfig,
         continuation_numbering: Option<ContinuationNumbering>,
+        silent_first_batch: bool,
     ) -> BatchSendResult {
         self.process_batch_send(
             chat_id,
@@ -56,6 +58,7 @@ impl Notifier {
             has_spoiler,
             download_config,
             continuation_numbering,
+            silent_first_batch,
         )
         .await
     }
@@ -100,6 +103,7 @@ impl Notifier {
             has_spoiler,
             &DownloadButtonConfig::default(),
             None,
+            false,
         )
         .await
     }

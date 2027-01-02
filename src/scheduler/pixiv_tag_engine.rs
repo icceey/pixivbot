@@ -26,6 +26,7 @@ pub struct PixivTagEngine {
     pixiv: PixivClient,
     notifier: Notifier,
     tick_interval_sec: u64,
+    max_retry_count: i32,
     window_days: u16,
     window_hours: i64,
     scan_target_hours: u16,
@@ -40,11 +41,13 @@ pub struct PixivTagEngine {
 }
 
 impl PixivTagEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         repo: Arc<Repo>,
         pixiv: PixivClient,
         notifier: Notifier,
         tick_interval_sec: u64,
+        max_retry_count: i32,
         config: &PixivConfig,
         telegraph: Option<TelegraphPublisher>,
         rewrite_config: Option<IpfS3PreviewRewriteConfig>,
@@ -54,6 +57,7 @@ impl PixivTagEngine {
             pixiv,
             notifier,
             tick_interval_sec,
+            max_retry_count,
             window_days: config.tag_window_days,
             window_hours: i64::from(config.tag_window_days) * 24,
             scan_target_hours: config.tag_scan_target_hours,
@@ -316,6 +320,15 @@ impl PixivTagEngine {
             self.repo.delete_pixiv_tag_delivery(&delivery).await?;
             return Ok(());
         }
+        if delivery.attempts > 0
+            && (self.max_retry_count <= 0 || delivery.attempts > i64::from(self.max_retry_count))
+        {
+            warn!(
+                "Abandoning Pixiv tag delivery for illust {} (sub {}, chat {}): attempts {} exceeded max_retry_count {}",
+                illust.id, sub.id, chat.id, delivery.attempts, self.max_retry_count
+            );
+            return self.repo.save_pixiv_tag_delivery(&delivery, true, 0).await;
+        }
         let delivery_ctx = PixivDeliveryContext {
             default_image_size: self.image_size,
             default_single: &self.default_single,
@@ -333,7 +346,7 @@ impl PixivTagEngine {
             &delivery_ctx,
         )
         .await;
-        let done = match result {
+        let succeeded = match result {
             Ok(PushResult::Success { .. }) => true,
             Ok(PushResult::Partial { .. } | PushResult::Failure { .. }) => false,
             Err(e) => {
@@ -341,15 +354,22 @@ impl PixivTagEngine {
                 false
             }
         };
-        delivery.attempts = if done {
-            0
+        let (done, delay) = if succeeded {
+            delivery.attempts = 0;
+            (true, 0)
         } else {
-            delivery.attempts.saturating_add(1)
-        };
-        let delay = if !done {
-            (300_i64 * (1_i64 << delivery.attempts.saturating_sub(1).min(7))).min(21600)
-        } else {
-            0
+            delivery.attempts = delivery.attempts.saturating_add(1);
+            if self.max_retry_count <= 0 || delivery.attempts > i64::from(self.max_retry_count) {
+                warn!(
+                    "Abandoning Pixiv tag delivery for illust {} (sub {}, chat {}) after {} failed attempt(s) (max_retry_count={})",
+                    illust.id, sub.id, chat.id, delivery.attempts, self.max_retry_count
+                );
+                (true, 0)
+            } else {
+                let delay =
+                    (300_i64 * (1_i64 << delivery.attempts.saturating_sub(1).min(7))).min(21600);
+                (false, delay)
+            }
         };
         self.repo
             .save_pixiv_tag_delivery(&delivery, done, Utc::now().timestamp() + delay)
