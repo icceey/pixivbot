@@ -219,6 +219,8 @@ pub struct PixivConfig {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub image_size: ImageSize,
+    // Enforces v1.0 config deserialization/validation; consumed by unified delivery wiring in Wave 2.
+    #[allow(dead_code)]
     #[serde(
         default = "default_pixiv_single",
         deserialize_with = "deserialize_non_empty_delivery"
@@ -330,6 +332,8 @@ fn default_pixiv_tag_scan_max_interval_minutes() -> u16 {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct BooruConfig {
+    // Enforces v1.0 config deserialization/validation; consumed by unified delivery wiring in Wave 2.
+    #[allow(dead_code)]
     #[serde(
         default = "default_booru_single",
         deserialize_with = "deserialize_non_empty_delivery"
@@ -475,6 +479,8 @@ pub struct EhentaiConfig {
     )]
     pub download_resolution: String,
     /// Default delivery modes for single-page galleries (default: `["photo"]`).
+    // Enforces v1.0 config deserialization/validation; consumed by unified delivery wiring in Wave 2.
+    #[allow(dead_code)]
     #[serde(
         default = "default_eh_single",
         deserialize_with = "deserialize_non_empty_delivery"
@@ -846,14 +852,6 @@ impl Config {
 
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.pixiv.default_single.is_empty(),
-            "pixiv.default_single must not be empty"
-        );
-        anyhow::ensure!(
-            !self.pixiv.default_multi.is_empty(),
-            "pixiv.default_multi must not be empty"
-        );
-        anyhow::ensure!(
             self.pixiv.tag_window_days > 0,
             "pixiv.tag_window_days must be positive"
         );
@@ -866,10 +864,6 @@ impl Config {
             "Pixiv tag scan target, page budget and minimum interval must be positive; maximum interval must be >= minimum"
         );
 
-        anyhow::ensure!(
-            !self.booru.default_single.is_empty(),
-            "booru.default_single must not be empty"
-        );
         let mut seen_sites = HashSet::new();
         for site in &self.booru.sites {
             anyhow::ensure!(!site.name.is_empty(), "booru site name must not be empty");
@@ -887,15 +881,6 @@ impl Config {
                 site.name
             );
         }
-
-        anyhow::ensure!(
-            !self.ehentai.default_single.is_empty(),
-            "ehentai.default_single must not be empty"
-        );
-        anyhow::ensure!(
-            !self.ehentai.default_multi.is_empty(),
-            "ehentai.default_multi must not be empty"
-        );
 
         Ok(())
     }
