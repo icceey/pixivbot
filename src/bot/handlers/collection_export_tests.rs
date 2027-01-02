@@ -167,6 +167,14 @@ fn collection_harness(
     ));
     let booru_registry = BooruSiteRegistry::from_configs(&[site]);
     let wakeup = Arc::new(tokio::sync::Notify::new());
+    let telegraph = TelegraphPublisher::new(
+        Arc::new(TelegraphClient::new_with_urls(
+            "fake".into(),
+            format!("{base}/unused-upload"),
+            base.into(),
+        )),
+        Arc::new(PixiUploader::new_with_url(format!("{base}/image-host"))),
+    );
     let handler = BotHandler::new(crate::bot::BotHandlerConfig {
         repo: repo.clone(),
         pixiv_client: Some(pixiv_client.clone()),
@@ -181,7 +189,8 @@ fn collection_harness(
         booru_registry: booru_registry.clone(),
         eh_client: None,
         eh_config: Arc::new(EhentaiConfig::default()),
-        has_telegraph: true,
+        telegraph: Some(telegraph.clone()),
+        rewrite_config: None,
         collection_wakeup: wakeup.clone(),
     });
     let engine = CollectionEngine::new(CollectionEngineConfig {
@@ -190,14 +199,7 @@ fn collection_harness(
         pixiv_client: Some(pixiv_client),
         downloader,
         booru_registry,
-        telegraph: Some(TelegraphPublisher::new(
-            Arc::new(TelegraphClient::new_with_urls(
-                "fake".into(),
-                format!("{base}/unused-upload"),
-                base.into(),
-            )),
-            Arc::new(PixiUploader::new_with_url(format!("{base}/image-host"))),
-        )),
+        telegraph: Some(telegraph),
         rewrite_config: None,
         max_retry_count: 1,
         wakeup,
@@ -598,7 +600,7 @@ async fn collection_worker_does_not_retry_publication_errors() {
         })
         .unwrap();
         let job_id = repo
-            .enqueue_collection_job(chat_id.0, 42, source, true)
+            .enqueue_collection_job_with_outputs(chat_id.0, 42, source, &[MultiDelivery::Telegraph])
             .await
             .unwrap();
         let bot = Bot::new("fake_token")
@@ -1145,4 +1147,862 @@ async fn collection_multi_output_delivers_file_and_album_with_navigation_keyboar
     wait_for_job_status(&repo, album_job, None).await;
     let _ = shutdown_tx2.send(true);
     timeout(DELIVERY_TIMEOUT, worker2).await.unwrap().unwrap();
+}
+
+fn pixiv_illust_fixture(
+    id: u64,
+    title: &str,
+    artist: &str,
+    urls: &[String],
+) -> pixiv_client::Illust {
+    let page_count = urls.len() as u32;
+    let single_url = if urls.len() == 1 {
+        Some(urls[0].clone())
+    } else {
+        None
+    };
+    let meta_pages: Vec<Value> = if urls.len() > 1 {
+        urls.iter()
+            .map(|url| {
+                json!({
+                    "image_urls": {
+                        "square_medium": url,
+                        "medium": url,
+                        "large": url,
+                        "original": url
+                    }
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let first = urls
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "https://example.invalid/empty.png".into());
+    serde_json::from_value(json!({
+        "id": id,
+        "title": title,
+        "type": "illust",
+        "image_urls": {
+            "square_medium": first,
+            "medium": first,
+            "large": first,
+            "original": single_url
+        },
+        "caption": "",
+        "restrict": 0,
+        "user": {"id": 77, "name": artist, "account": "artist"},
+        "tags": [],
+        "create_date": "2026-01-01T00:00:00+09:00",
+        "page_count": page_count,
+        "width": 100,
+        "height": 100,
+        "sanity_level": 2,
+        "x_restrict": 0,
+        "meta_single_page": {"original_image_url": single_url},
+        "meta_pages": meta_pages,
+        "total_view": 100,
+        "total_bookmarks": 50,
+        "is_bookmarked": false,
+        "visible": true
+    }))
+    .unwrap()
+}
+
+fn pixiv_ugoira_fixture(id: u64) -> pixiv_client::Illust {
+    let mut illust = pixiv_illust_fixture(
+        id,
+        "Motion",
+        "Animator",
+        &["https://example.invalid/frame.png".into()],
+    );
+    illust.illust_type = "ugoira".into();
+    illust
+}
+
+fn test_chat_message(chat_id: ChatId, text: &str) -> Message {
+    serde_json::from_value(json!({
+        "message_id": 10,
+        "date": 1700000000,
+        "from": {"id": 42, "is_bot": false, "first_name": "Member"},
+        "chat": {"id": chat_id.0, "type": "private", "first_name": "Member"},
+        "text": text
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn download_out_and_telegraph_persist_exact_collection_and_eh_delivery_modes() {
+    use crate::config::SingleDelivery;
+    use crate::db::entities::eh_download_queue;
+    use crate::db::types::EhDeliveryModes;
+    use eh_client::{EhClient, EhCookies};
+
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let chat_id = ChatId(42);
+    let sent = ResponseTemplate::new(200).set_body_json(json!({
+        "ok": true,
+        "result": {
+            "message_id": 99,
+            "date": 1700000000,
+            "chat": {"id": chat_id.0, "type": "private", "first_name": "Member"},
+            "from": {"id": 1, "is_bot": true, "first_name": "Bot"},
+            "text": "ok"
+        }
+    }));
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendMessage"))
+        .respond_with(sent)
+        .mount(&server)
+        .await;
+
+    // Mock EH gdata API: gid 1001/1006 have 1 page; gid 1002/1003/1004/1005 have 12 pages.
+    Mock::given(method("POST"))
+        .and(path("/api.php"))
+        .respond_with(|req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let gid = body["gidlist"][0][0].as_u64().unwrap();
+            let token = body["gidlist"][0][1].as_str().unwrap();
+            let filecount = if matches!(gid, 1001 | 1006) {
+                "1"
+            } else {
+                "12"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "gmetadata": [{
+                    "gid": gid,
+                    "token": token,
+                    "title": format!("Gallery {gid}"),
+                    "title_jpn": null,
+                    "category": "Doujinshi",
+                    "thumb": "https://ehgt.org/t/1.jpg",
+                    "uploader": "tester",
+                    "posted": "1700000000",
+                    "filecount": filecount,
+                    "filesize": 2048,
+                    "expunged": false,
+                    "rating": "4.5",
+                    "tags": []
+                }]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let repo = Arc::new(setup_test_db().await.unwrap());
+    repo.upsert_chat(chat_id.0, "private".into(), None, true, Default::default())
+        .await
+        .unwrap();
+
+    let bot = Bot::new("fake_token")
+        .set_api_url(base.parse().unwrap())
+        .throttle(Limits::default());
+    let cache = tempfile::tempdir().unwrap();
+    let site: BooruSiteConfig = serde_json::from_value(json!({
+        "name": "pool-test", "engine_type": "danbooru", "base_url": base
+    }))
+    .unwrap();
+    let downloader = Arc::new(Downloader::new(
+        reqwest::Client::new(),
+        FileCacheManager::new(cache.path(), 7),
+    ));
+    let eh_client =
+        Arc::new(EhClient::new(&base, &format!("{base}/api.php"), EhCookies::default()).unwrap());
+    // Deliberately set EH default_multi to Telegraph-only (default_sends_archive() == false)
+    // to prove `/download` works independently of `[ehentai].default_multi`.
+    let eh_config = Arc::new(EhentaiConfig {
+        default_multi: vec![MultiDelivery::Telegraph],
+        ..Default::default()
+    });
+    let telegraph = TelegraphPublisher::new(
+        Arc::new(TelegraphClient::new_with_urls(
+            "fake".into(),
+            format!("{base}/unused-upload"),
+            base.clone(),
+        )),
+        Arc::new(PixiUploader::new_with_url(format!("{base}/image-host"))),
+    );
+    let handler = BotHandler::new(crate::bot::BotHandlerConfig {
+        repo: Arc::clone(&repo),
+        pixiv_client: Some(PixivClient::new("fake".into()).unwrap()),
+        notifier: Notifier::new(bot.clone(), downloader),
+        default_sensitive_tags: vec![],
+        owner_id: None,
+        is_public_mode: false,
+        image_size: pixiv_client::ImageSize::Large,
+        require_mention_in_group: true,
+        cache_dir: String::new(),
+        log_dir: String::new(),
+        booru_registry: BooruSiteRegistry::from_configs(&[site]),
+        eh_client: Some(eh_client),
+        eh_config,
+        telegraph: Some(telegraph),
+        rewrite_config: None,
+        collection_wakeup: Arc::default(),
+    });
+
+    // 1. Collections: `out=zip,tg` and `out=file` persist exact outputs; `out=photo` rejected.
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            format!("{base}/pools/9 out=zip,tg,zip"),
+        )
+        .await
+        .unwrap();
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            format!("out=FILE {base}/pools/10"),
+        )
+        .await
+        .unwrap();
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            format!("{base}/pools/11 out=photo"),
+        )
+        .await
+        .unwrap();
+    let jobs = repo
+        .list_active_collection_jobs_by_chat(chat_id.0)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(
+        jobs[0].effective_outputs(),
+        vec![MultiDelivery::Zip, MultiDelivery::Telegraph]
+    );
+    assert_eq!(jobs[1].effective_outputs(), vec![MultiDelivery::File]);
+
+    // 2. E-Hentai default `/download` ignores `[ehentai].default_multi = ["telegraph"]`:
+    //    1-page gallery -> single=[File]; multi-page gallery -> multi=[Zip].
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            "https://e-hentai.org/g/1001/aaaaaaaaaa/".into(),
+        )
+        .await
+        .unwrap();
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            "https://e-hentai.org/g/1002/bbbbbbbbbb/".into(),
+        )
+        .await
+        .unwrap();
+    // 3. E-Hentai explicit `out=zip,tg` on multi-page gallery, and `/telegraph` Telegraph-only.
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            "https://e-hentai.org/g/1003/cccccccccc/ out=zip,tg".into(),
+        )
+        .await
+        .unwrap();
+    handler
+        .handle_telegraph(
+            bot.clone(),
+            test_chat_message(chat_id, "/telegraph"),
+            chat_id,
+            "https://e-hentai.org/g/1004/dddddddddd/".into(),
+        )
+        .await
+        .unwrap();
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            "https://e-hentai.org/g/1006/ffffffffff/ out=photo,file".into(),
+        )
+        .await
+        .unwrap();
+    // 4. Invalid `out=` combos against gallery filecount must not enqueue.
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            "https://e-hentai.org/g/1001/aaaaaaaaaa/ out=album".into(),
+        )
+        .await
+        .unwrap();
+    handler
+        .handle_download(
+            bot.clone(),
+            test_chat_message(chat_id, "/download"),
+            chat_id,
+            "https://e-hentai.org/g/1005/eeeeeeeeee/ out=photo".into(),
+        )
+        .await
+        .unwrap();
+
+    let mut eh_rows = eh_download_queue::Entity::find()
+        .all(repo.db())
+        .await
+        .unwrap();
+    eh_rows.sort_by_key(|row| row.gid);
+    assert_eq!(
+        eh_rows.iter().map(|r| r.gid).collect::<Vec<_>>(),
+        vec![1001, 1002, 1003, 1004, 1006]
+    );
+    assert_eq!(
+        eh_rows[0].parsed_delivery_modes(),
+        Some(EhDeliveryModes {
+            single: vec![SingleDelivery::File],
+            multi: vec![],
+        })
+    );
+    assert!(!eh_rows[0].telegraph);
+    assert_eq!(
+        eh_rows[1].parsed_delivery_modes(),
+        Some(EhDeliveryModes {
+            single: vec![],
+            multi: vec![MultiDelivery::Zip],
+        })
+    );
+    assert!(eh_rows[1].needs_archive(false));
+    assert!(!eh_rows[1].telegraph);
+    assert_eq!(
+        eh_rows[2].parsed_delivery_modes(),
+        Some(EhDeliveryModes {
+            single: vec![],
+            multi: vec![MultiDelivery::Zip, MultiDelivery::Telegraph],
+        })
+    );
+    assert!(eh_rows[2].needs_archive(false));
+    assert!(eh_rows[2].telegraph);
+    assert_eq!(
+        eh_rows[3].parsed_delivery_modes(),
+        Some(EhDeliveryModes {
+            single: vec![],
+            multi: vec![MultiDelivery::Telegraph],
+        })
+    );
+    assert!(!eh_rows[3].needs_archive(true));
+    assert!(eh_rows[3].telegraph);
+    assert_eq!(
+        eh_rows[4].parsed_delivery_modes(),
+        Some(EhDeliveryModes {
+            single: vec![SingleDelivery::Photo, SingleDelivery::File],
+            multi: vec![],
+        })
+    );
+    assert!(!eh_rows[4].telegraph);
+}
+
+#[tokio::test]
+async fn pixiv_direct_download_and_telegraph_handle_outputs_rewrites_and_ugoira() {
+    use super::super::export::DownloadOutputs;
+
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let red = png([255, 0, 0]);
+    let blue = png([0, 0, 255]);
+    Mock::given(method("GET"))
+        .and(path("/pixiv/p0.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(red.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pixiv/p1.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(blue.clone()))
+        .mount(&server)
+        .await;
+
+    let chat_id = ChatId(42);
+    let sent_msg = json!({
+        "message_id": 7,
+        "date": 1700000000,
+        "chat": {"id": chat_id.0, "type": "private", "first_name": "Member"},
+        "from": {"id": 99, "is_bot": true, "first_name": "Bot"},
+        "text": "ok"
+    });
+    let sent = ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": sent_msg}));
+
+    let (docs_tx, mut docs_rx) = mpsc::unbounded_channel();
+    let doc_resp = sent.clone();
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendDocument"))
+        .respond_with(move |req: &Request| {
+            docs_tx.send(req.clone()).unwrap();
+            doc_resp.clone()
+        })
+        .mount(&server)
+        .await;
+
+    let (photos_tx, mut photos_rx) = mpsc::unbounded_channel();
+    let photo_resp = sent.clone();
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendPhoto"))
+        .respond_with(move |req: &Request| {
+            photos_tx.send(req.clone()).unwrap();
+            photo_resp.clone()
+        })
+        .mount(&server)
+        .await;
+
+    let (msgs_tx, mut msgs_rx) = mpsc::unbounded_channel();
+    let msg_resp = sent;
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendMessage"))
+        .respond_with(move |req: &Request| {
+            msgs_tx.send(req.clone()).unwrap();
+            msg_resp.clone()
+        })
+        .mount(&server)
+        .await;
+
+    let page_url = format!("{base}/Starlight-Work");
+    Mock::given(method("POST"))
+        .and(path("/createPage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": {"url": page_url}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/editPage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": {"url": page_url}
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let repo = Arc::new(setup_test_db().await.unwrap());
+    repo.upsert_chat(chat_id.0, "private".into(), None, true, Default::default())
+        .await
+        .unwrap();
+    let bot = Bot::new("fake_token")
+        .set_api_url(base.parse().unwrap())
+        .throttle(Limits::default());
+    let cache = tempfile::tempdir().unwrap();
+    let pixiv_client = PixivClient::new("fake".into()).unwrap();
+    let downloader = Arc::new(Downloader::new(
+        reqwest::Client::new(),
+        FileCacheManager::new(cache.path(), 7),
+    ));
+    let rewrite_config = IpfS3PreviewRewriteConfig {
+        preview_gateway_url: "https://preview.example/ipfs".into(),
+        public_gateway_url: "https://ipfs.io/ipfs".into(),
+        delay_sec: 0,
+    };
+    let uploader = Arc::new(PreviewGatewayMockUploader {
+        preview_gateway: rewrite_config.preview_gateway_url.clone(),
+        public_gateway: rewrite_config.public_gateway_url.clone(),
+    });
+    let telegraph = TelegraphPublisher::new(
+        Arc::new(TelegraphClient::new_with_urls(
+            "fake".into(),
+            format!("{base}/unused-upload"),
+            base.clone(),
+        )),
+        uploader,
+    );
+    let handler = BotHandler::new(crate::bot::BotHandlerConfig {
+        repo: Arc::clone(&repo),
+        pixiv_client: Some(pixiv_client.clone()),
+        notifier: Notifier::new(bot.clone(), downloader),
+        default_sensitive_tags: vec![],
+        owner_id: None,
+        is_public_mode: false,
+        image_size: pixiv_client::ImageSize::Large,
+        require_mention_in_group: true,
+        cache_dir: String::new(),
+        log_dir: String::new(),
+        booru_registry: Arc::default(),
+        eh_client: None,
+        eh_config: Arc::new(EhentaiConfig::default()),
+        telegraph: Some(telegraph),
+        rewrite_config: Some(rewrite_config),
+        collection_wakeup: Arc::default(),
+    });
+
+    let multi_illust = pixiv_illust_fixture(
+        9001,
+        "Starlight",
+        "Alice",
+        &[
+            format!("{base}/pixiv/p0.png"),
+            format!("{base}/pixiv/p1.png"),
+        ],
+    );
+
+    // 1. Default multi-page download -> single ZIP containing both pages.
+    handler
+        .process_illust_downloads(
+            bot.clone(),
+            chat_id,
+            &pixiv_client,
+            vec![multi_illust.clone()],
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let zip_req = docs_rx.try_recv().expect("expected default ZIP document");
+    let zip_parts = multipart_parts(&zip_req);
+    let zip_bytes = zip_parts
+        .iter()
+        .find_map(|(h, b)| h.contains(".zip\"").then_some(*b))
+        .expect("default multi-page download must send a .zip");
+    let archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+    assert_eq!(archive.len(), 2);
+    assert!(docs_rx.try_recv().is_err());
+
+    // 2. Explicit `out=file` -> 2 separate SendDocument calls with raw PNG bytes.
+    let out_file = DownloadOutputs::parse_value("file").unwrap();
+    handler
+        .process_illust_downloads(
+            bot.clone(),
+            chat_id,
+            &pixiv_client,
+            vec![multi_illust.clone()],
+            vec![],
+            Some(&out_file),
+        )
+        .await
+        .unwrap();
+    let first_doc = docs_rx.try_recv().expect("expected first page document");
+    let second_doc = docs_rx.try_recv().expect("expected second page document");
+    assert!(multipart_parts(&first_doc)
+        .iter()
+        .any(|(h, b)| h.contains("Starlight_9001_p0.png") && *b == red.as_slice()));
+    assert!(multipart_parts(&second_doc)
+        .iter()
+        .any(|(h, b)| h.contains("Starlight_9001_p1.png") && *b == blue.as_slice()));
+    assert!(docs_rx.try_recv().is_err());
+
+    // 3. `out=zip,tg` -> ZIP + Telegraph link + queued preview rewrite.
+    let out_zip_tg = DownloadOutputs::parse_value("zip,tg").unwrap();
+    handler
+        .process_illust_downloads(
+            bot.clone(),
+            chat_id,
+            &pixiv_client,
+            vec![multi_illust.clone()],
+            vec![],
+            Some(&out_zip_tg),
+        )
+        .await
+        .unwrap();
+    let combo_zip = docs_rx.try_recv().expect("expected ZIP for out=zip,tg");
+    assert!(multipart_parts(&combo_zip)
+        .iter()
+        .any(|(h, _)| h.contains(".zip\"")));
+    let combo_tg = msgs_rx
+        .try_recv()
+        .expect("expected Telegraph message for out=zip,tg");
+    let combo_body: Value = serde_json::from_slice(&combo_tg.body).unwrap();
+    assert!(combo_body["text"].as_str().unwrap().contains(&page_url));
+
+    // 4. `/telegraph` (`telegraph_only`) on multi-page Pixiv artwork -> Telegraph link + rewrite.
+    let tg_only = DownloadOutputs::telegraph_only();
+    handler
+        .process_illust_downloads(
+            bot.clone(),
+            chat_id,
+            &pixiv_client,
+            vec![multi_illust.clone()],
+            vec![],
+            Some(&tg_only),
+        )
+        .await
+        .unwrap();
+    assert!(docs_rx.try_recv().is_err());
+    let tg_msg = msgs_rx
+        .try_recv()
+        .expect("expected Telegraph link for /telegraph");
+    let tg_body: Value = serde_json::from_slice(&tg_msg.body).unwrap();
+    let tg_text = tg_body["text"].as_str().unwrap();
+    assert!(tg_text.contains("Starlight - Alice"));
+    assert!(tg_text.contains(&page_url));
+
+    // Both Telegraph sends must have enqueued rewrite rows; worker rewrites preview -> public URLs.
+    let rewrites = telegraph_rewrites::Entity::find()
+        .all(repo.db())
+        .await
+        .unwrap();
+    assert_eq!(rewrites.len(), 2);
+    let rewrite_worker = TelegraphRewriteWorker::new(
+        Arc::clone(&repo),
+        Arc::new(TelegraphClient::new_with_urls(
+            "fake".into(),
+            format!("{base}/unused-upload"),
+            base.clone(),
+        )),
+        30,
+        3,
+    );
+    assert!(rewrite_worker.tick().await.unwrap());
+    assert!(rewrite_worker.tick().await.unwrap());
+    assert!(!rewrite_worker.tick().await.unwrap());
+
+    // 5. Single-page `out=photo,file` sends both Photo and Document; ugoira `out=tg` rejected.
+    let single_illust =
+        pixiv_illust_fixture(9002, "Solo", "Bob", &[format!("{base}/pixiv/p0.png")]);
+    let out_photo_file = DownloadOutputs::parse_value("photo,file").unwrap();
+    handler
+        .process_illust_downloads(
+            bot.clone(),
+            chat_id,
+            &pixiv_client,
+            vec![single_illust],
+            vec![],
+            Some(&out_photo_file),
+        )
+        .await
+        .unwrap();
+    assert!(photos_rx.try_recv().is_ok());
+    assert!(docs_rx.try_recv().is_ok());
+
+    handler
+        .process_illust_downloads(
+            bot.clone(),
+            chat_id,
+            &pixiv_client,
+            vec![pixiv_ugoira_fixture(9003)],
+            vec![],
+            Some(&tg_only),
+        )
+        .await
+        .unwrap();
+    let ugoira_msg = msgs_rx
+        .try_recv()
+        .expect("expected static-only rejection for ugoira /telegraph");
+    let ugoira_body: Value = serde_json::from_slice(&ugoira_msg.body).unwrap();
+    assert!(ugoira_body["text"].as_str().unwrap().contains("静态图片"));
+
+    // 6. Invalid `out=photo` on multi-page rejects upfront without sending any document or photo.
+    let out_photo = DownloadOutputs::parse_value("photo").unwrap();
+    handler
+        .process_illust_downloads(
+            bot,
+            chat_id,
+            &pixiv_client,
+            vec![multi_illust],
+            vec![],
+            Some(&out_photo),
+        )
+        .await
+        .unwrap();
+    let invalid_msg = msgs_rx
+        .try_recv()
+        .expect("expected rejection for out=photo on multi-page");
+    let invalid_body: Value = serde_json::from_slice(&invalid_msg.body).unwrap();
+    assert!(invalid_body["text"].as_str().unwrap().contains("out=album"));
+    assert!(docs_rx.try_recv().is_err());
+    assert!(photos_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn telegraph_routes_pixiv_artwork_url_id_and_reply_and_skips_rewrite_on_send_failure() {
+    use super::super::export::DownloadOutputs;
+
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let red = png([255, 0, 0]);
+    Mock::given(method("GET"))
+        .and(path("/pixiv/fail-send.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(red))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/createPage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": {"url": format!("{base}/Should-Not-Rewrite")}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let chat_id = ChatId(42);
+    // Telegram rejects the Telegraph link send (500), then accepts the fallback error notice.
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendMessage"))
+        .and(|req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            body["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Should-Not-Rewrite"))
+        })
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "ok": false, "error_code": 500, "description": "Internal Server Error"
+        })))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (notices_tx, mut notices_rx) = mpsc::unbounded_channel();
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendMessage"))
+        .respond_with(move |req: &Request| {
+            notices_tx.send(req.clone()).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "result": {
+                    "message_id": 12,
+                    "date": 1700000000,
+                    "chat": {"id": chat_id.0, "type": "private", "first_name": "Member"},
+                    "from": {"id": 99, "is_bot": true, "first_name": "Bot"},
+                    "text": "ok"
+                }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let repo = Arc::new(setup_test_db().await.unwrap());
+    repo.upsert_chat(chat_id.0, "private".into(), None, true, Default::default())
+        .await
+        .unwrap();
+    let bot = Bot::new("fake_token")
+        .set_api_url(base.parse().unwrap())
+        .throttle(Limits::default());
+    let cache = tempfile::tempdir().unwrap();
+    let downloader = Arc::new(Downloader::new(
+        reqwest::Client::new(),
+        FileCacheManager::new(cache.path(), 7),
+    ));
+    let rewrite_config = IpfS3PreviewRewriteConfig {
+        preview_gateway_url: "https://preview.example/ipfs".into(),
+        public_gateway_url: "https://ipfs.io/ipfs".into(),
+        delay_sec: 0,
+    };
+    let telegraph = TelegraphPublisher::new(
+        Arc::new(TelegraphClient::new_with_urls(
+            "fake".into(),
+            format!("{base}/unused-upload"),
+            base.clone(),
+        )),
+        Arc::new(PreviewGatewayMockUploader {
+            preview_gateway: rewrite_config.preview_gateway_url.clone(),
+            public_gateway: rewrite_config.public_gateway_url.clone(),
+        }),
+    );
+
+    // 1. With `pixiv_client: None`, verify `/telegraph` routes Pixiv URL, bare ID, and bot-artwork
+    //    reply directly into the Pixiv artwork branch (answering "Pixiv 功能未启用", not usage help).
+    let no_pixiv_handler = BotHandler::new(crate::bot::BotHandlerConfig {
+        repo: Arc::clone(&repo),
+        pixiv_client: None,
+        notifier: Notifier::new(bot.clone(), Arc::clone(&downloader)),
+        default_sensitive_tags: vec![],
+        owner_id: None,
+        is_public_mode: false,
+        image_size: pixiv_client::ImageSize::Large,
+        require_mention_in_group: true,
+        cache_dir: String::new(),
+        log_dir: String::new(),
+        booru_registry: Arc::default(),
+        eh_client: None,
+        eh_config: Arc::new(EhentaiConfig::default()),
+        telegraph: Some(telegraph.clone()),
+        rewrite_config: Some(rewrite_config.clone()),
+        collection_wakeup: Arc::default(),
+    });
+    let reply_to_artwork: Message = serde_json::from_value(json!({
+        "message_id": 11,
+        "date": 1700000001,
+        "from": {"id": 42, "is_bot": false, "first_name": "Member"},
+        "chat": {"id": chat_id.0, "type": "private", "first_name": "Member"},
+        "text": "/telegraph",
+        "reply_to_message": {
+            "message_id": 10,
+            "date": 1700000000,
+            "from": {"id": 99, "is_bot": true, "first_name": "Bot"},
+            "chat": {"id": chat_id.0, "type": "private", "first_name": "Member"},
+            "text": "https://www.pixiv.net/artworks/123456\nBy Artist",
+            "entities": [{
+                "offset": 42,
+                "length": 6,
+                "type": "text_link",
+                "url": "https://www.pixiv.net/users/789"
+            }]
+        }
+    }))
+    .unwrap();
+    for (msg, args) in [
+        (
+            test_chat_message(chat_id, "/telegraph"),
+            "https://www.pixiv.net/artworks/123456".to_string(),
+        ),
+        (
+            test_chat_message(chat_id, "/telegraph"),
+            "123456".to_string(),
+        ),
+        (reply_to_artwork, String::new()),
+    ] {
+        no_pixiv_handler
+            .handle_telegraph(bot.clone(), msg, chat_id, args)
+            .await
+            .unwrap();
+        let notice = notices_rx
+            .try_recv()
+            .expect("expected Pixiv disabled notice");
+        let body: Value = serde_json::from_slice(&notice.body).unwrap();
+        assert_eq!(body["text"].as_str(), Some("Pixiv 功能未启用"));
+    }
+
+    // 2. When Telegram SendMessage fails for a Pixiv Telegraph page, no rewrite row is enqueued.
+    let pixiv_client = PixivClient::new("fake".into()).unwrap();
+    let handler = BotHandler::new(crate::bot::BotHandlerConfig {
+        repo: Arc::clone(&repo),
+        pixiv_client: Some(pixiv_client.clone()),
+        notifier: Notifier::new(bot.clone(), downloader),
+        default_sensitive_tags: vec![],
+        owner_id: None,
+        is_public_mode: false,
+        image_size: pixiv_client::ImageSize::Large,
+        require_mention_in_group: true,
+        cache_dir: String::new(),
+        log_dir: String::new(),
+        booru_registry: Arc::default(),
+        eh_client: None,
+        eh_config: Arc::new(EhentaiConfig::default()),
+        telegraph: Some(telegraph),
+        rewrite_config: Some(rewrite_config),
+        collection_wakeup: Arc::default(),
+    });
+    let illust = pixiv_illust_fixture(
+        9004,
+        "NoRewrite",
+        "Carol",
+        &[format!("{base}/pixiv/fail-send.png")],
+    );
+    handler
+        .process_illust_downloads(
+            bot,
+            chat_id,
+            &pixiv_client,
+            vec![illust],
+            vec![],
+            Some(&DownloadOutputs::telegraph_only()),
+        )
+        .await
+        .unwrap();
+    assert!(telegraph_rewrites::Entity::find()
+        .all(repo.db())
+        .await
+        .unwrap()
+        .is_empty());
 }

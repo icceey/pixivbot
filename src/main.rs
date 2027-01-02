@@ -134,7 +134,6 @@ async fn main() -> Result<()> {
     }
 
     let collection_wakeup = Arc::new(tokio::sync::Notify::new());
-    let has_telegraph = telegraph.publisher.is_some();
     let collection_engine = scheduler::CollectionEngine::new(scheduler::CollectionEngineConfig {
         repo: Arc::clone(&repo),
         bot: bot.clone(),
@@ -213,7 +212,8 @@ async fn main() -> Result<()> {
             booru_registry,
             eh_client,
             eh_config: Arc::new(config.ehentai.clone()),
-            has_telegraph,
+            telegraph: telegraph.publisher,
+            rewrite_config: telegraph.rewrite_config,
             collection_wakeup,
         });
         let bot_shutdown = shutdown_rx.clone();

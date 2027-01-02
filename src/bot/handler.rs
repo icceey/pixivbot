@@ -8,6 +8,7 @@ use crate::db::types::{DeliveryPreference, TagFilter, TaskType, UserRole};
 use crate::pixiv::client::PixivClient;
 use crate::utils::caption;
 use booru_client::PopularScale;
+use media_publish::{IpfS3PreviewRewriteConfig, TelegraphPublisher};
 use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::ParseMode;
@@ -28,7 +29,8 @@ pub struct BotHandlerConfig {
     pub booru_registry: Arc<BooruSiteRegistry>,
     pub eh_client: Option<Arc<eh_client::EhClient>>,
     pub eh_config: Arc<EhentaiConfig>,
-    pub has_telegraph: bool,
+    pub telegraph: Option<TelegraphPublisher>,
+    pub rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     pub collection_wakeup: Arc<tokio::sync::Notify>,
 }
 
@@ -50,7 +52,8 @@ pub struct BotHandler {
     pub(crate) booru_registry: Arc<BooruSiteRegistry>,
     pub(crate) eh_client: Option<Arc<eh_client::EhClient>>,
     pub(crate) eh_config: Arc<EhentaiConfig>,
-    pub(crate) has_telegraph: bool,
+    pub(crate) telegraph: Option<TelegraphPublisher>,
+    pub(crate) rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     pub(crate) collection_wakeup: Arc<tokio::sync::Notify>,
 }
 
@@ -70,9 +73,14 @@ impl BotHandler {
             booru_registry: config.booru_registry,
             eh_client: config.eh_client,
             eh_config: config.eh_config,
-            has_telegraph: config.has_telegraph,
+            telegraph: config.telegraph,
+            rewrite_config: config.rewrite_config,
             collection_wakeup: config.collection_wakeup,
         }
+    }
+
+    pub(crate) fn has_telegraph(&self) -> bool {
+        self.telegraph.is_some()
     }
 
     pub async fn handle_command(
@@ -151,7 +159,6 @@ impl BotHandler {
 
             Command::ESub(args) => self.handle_esub(bot, chat_id, user_id, args).await,
             Command::EUnsub(args) => self.handle_eunsub(bot, chat_id, user_id, args).await,
-            Command::EDl(args) => self.handle_edl(bot, msg, chat_id, args).await,
             Command::EStatus {} => self.handle_estatus(bot, chat_id).await,
             Command::Telegraph(args) => self.handle_telegraph(bot, msg, chat_id, args).await,
 

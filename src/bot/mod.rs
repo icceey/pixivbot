@@ -43,7 +43,7 @@ pub async fn run(
     let has_pixiv = handler.pixiv_client.is_some();
     let has_booru = !handler.booru_registry.is_empty();
     let has_ehentai = handler.eh_client.is_some();
-    let has_telegraph = handler.has_telegraph;
+    let has_telegraph = handler.has_telegraph();
 
     info!(
         "Bot mode: {} (new chats will be {} by default)",

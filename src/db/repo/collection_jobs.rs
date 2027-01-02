@@ -22,27 +22,6 @@ pub enum CollectionRetryStage {
 }
 
 impl Repo {
-    pub async fn enqueue_collection_job(
-        &self,
-        chat_id: i64,
-        user_id: i64,
-        source: String,
-        telegraph: bool,
-    ) -> Result<i64> {
-        let result = self
-            .db
-            .execute(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                "INSERT INTO collection_jobs (chat_id, user_id, source, telegraph, queue_order)
-                 VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(queue_order), 0) + 1 FROM collection_jobs))",
-                [chat_id.into(), user_id.into(), source.into(), telegraph.into()],
-            ))
-            .await?;
-        Ok(result.last_insert_id() as i64)
-    }
-
-    // Consumed by Milestone 2 Wave 2 `/download out=...` and Milestone 3 `/telegraph`.
-    #[allow(dead_code)]
     pub async fn enqueue_collection_job_with_outputs(
         &self,
         chat_id: i64,
@@ -302,7 +281,12 @@ mod tests {
     async fn continuation_is_single_use_and_joins_the_back_of_the_queue() -> Result<()> {
         let repo = setup_test_db().await?;
         let id = repo
-            .enqueue_collection_job(-42, 7, "first".into(), true)
+            .enqueue_collection_job_with_outputs(
+                -42,
+                7,
+                "first".into(),
+                &[MultiDelivery::Telegraph],
+            )
             .await?;
         let (left, right) = tokio::join!(repo.claim_collection_job(), repo.claim_collection_job());
         let initial = match (left?, right?) {
@@ -335,7 +319,7 @@ mod tests {
         repo.finish_collection_batch(id, 12, Some(cursor.into()))
             .await?;
         let other = repo
-            .enqueue_collection_job(-42, 8, "other".into(), false)
+            .enqueue_collection_job_with_outputs(-42, 8, "other".into(), &[MultiDelivery::Zip])
             .await?;
         for (chat, user, generation) in [(-43, 7, 1), (-42, 8, 1), (-42, 7, 2)] {
             assert_eq!(
@@ -384,7 +368,7 @@ mod tests {
             .await?
             .is_none());
         assert!(
-            repo.enqueue_collection_job(-42, 7, "next".into(), false)
+            repo.enqueue_collection_job_with_outputs(-42, 7, "next".into(), &[MultiDelivery::Zip])
                 .await?
                 > id
         );
@@ -406,9 +390,17 @@ mod tests {
             .unwrap();
         Migrator::up(&db, Some(u32::try_from(before_retries)?)).await?;
         let repo = Repo::new(db);
+        // Simulate a row persisted before the retry and outputs migrations existed.
         let legacy = repo
-            .enqueue_collection_job(-42, 7, "legacy".into(), true)
-            .await?;
+            .db
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO collection_jobs (chat_id, user_id, source, telegraph, queue_order)
+                 VALUES (?, ?, ?, ?, 1)",
+                [(-42_i64).into(), 7_i64.into(), "legacy".into(), true.into()],
+            ))
+            .await?
+            .last_insert_id() as i64;
         Migrator::up(&repo.db, None).await?;
         assert_eq!(repo.next_collection_retry_at().await?, None);
         let job = repo.claim_collection_job().await?.unwrap();
@@ -428,7 +420,7 @@ mod tests {
         assert!(repo.recover_collection_jobs().await?.is_empty());
         assert_eq!(repo.next_collection_retry_at().await?, Some(deadline));
         let ready = repo
-            .enqueue_collection_job(-42, 8, "ready".into(), false)
+            .enqueue_collection_job_with_outputs(-42, 8, "ready".into(), &[MultiDelivery::Zip])
             .await?;
         assert_eq!(repo.next_collection_retry_at().await?, Some(deadline));
         assert_eq!(repo.claim_collection_job().await?.unwrap().id, ready);
@@ -450,7 +442,12 @@ mod tests {
     async fn retry_budget_spans_stages_and_rejects_stale_attempts() -> Result<()> {
         let repo = setup_test_db().await?;
         let id = repo
-            .enqueue_collection_job(-42, 7, "batch".into(), true)
+            .enqueue_collection_job_with_outputs(
+                -42,
+                7,
+                "batch".into(),
+                &[MultiDelivery::Telegraph],
+            )
             .await?;
         repo.claim_collection_job().await?.unwrap();
         repo.mark_collection_publishing(id).await?;
@@ -515,7 +512,12 @@ mod tests {
         Migrator::up(&db, None).await?;
         let repo = Repo::new(db);
         let interrupted = repo
-            .enqueue_collection_job(-42, 7, "interrupted".into(), true)
+            .enqueue_collection_job_with_outputs(
+                -42,
+                7,
+                "interrupted".into(),
+                &[MultiDelivery::Telegraph],
+            )
             .await?;
         repo.claim_collection_job().await?.unwrap();
         repo.mark_collection_publishing(interrupted).await?;
@@ -529,14 +531,14 @@ mod tests {
         repo.mark_collection_publishing(interrupted).await?;
 
         let waiting = repo
-            .enqueue_collection_job(-42, 7, "waiting".into(), false)
+            .enqueue_collection_job_with_outputs(-42, 7, "waiting".into(), &[MultiDelivery::Zip])
             .await?;
         repo.claim_collection_job().await?.unwrap();
         repo.mark_collection_publishing(waiting).await?;
         repo.finish_collection_batch(waiting, 5, Some(r#"{"offset":5}"#.into()))
             .await?;
         let preparing = repo
-            .enqueue_collection_job(-42, 8, "preparing".into(), false)
+            .enqueue_collection_job_with_outputs(-42, 8, "preparing".into(), &[MultiDelivery::Zip])
             .await?;
         assert_eq!(repo.claim_collection_job().await?.unwrap().id, preparing);
 

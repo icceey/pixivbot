@@ -41,7 +41,7 @@ pub enum Command {
     #[command(description = "显示和管理聊天设置")]
     Settings,
     #[command(
-        description = "下载作品原图或集合 ZIP\n  用法: /download <作品链接|作品ID|集合链接>，或回复含链接的消息；仅 Pixiv 日期榜可加 limit=N 限制总张数"
+        description = "按需下载作品、集合或画廊\n  用法: /download <链接|作品ID> [out=...] [limit=N]，或回复含链接的消息"
     )]
     Download(String),
     #[command(description = "订阅 Booru 标签\n  用法: /bsub [ch=<频道ID>] <站点:标签> [过滤条件]")]
@@ -62,12 +62,10 @@ pub enum Command {
     ESub(String),
     #[command(description = "取消 E-Hentai 订阅\n  用法: /eunsub [ch=<频道ID>] <list中的完整ID>")]
     EUnsub(String),
-    #[command(description = "直接下载 E-Hentai 画廊\n  用法: /edl <url> [telegraph=on]")]
-    EDl(String),
     #[command(description = "查看当前聊天的 E-Hentai 下载队列", parse_with = "split")]
     EStatus {},
     #[command(
-        description = "获取画廊或集合的 Telegraph 阅读链接\n  用法: /telegraph <画廊链接|集合链接>，或回复含链接的消息；仅 Pixiv 日期榜可加 limit=N 限制总张数"
+        description = "生成 Telegraph 阅读链接\n  用法: /telegraph <链接|作品ID> [limit=N]，或回复含链接的消息"
     )]
     Telegraph(String),
     #[command(description = "取消当前设置操作")]
@@ -112,7 +110,7 @@ impl Command {
             BotCommand::new("settings", "显示和管理聊天设置"),
             BotCommand::new(
                 "download",
-                "下载作品原图或集合 ZIP - /download <链接|作品ID>",
+                "按需下载 - /download <链接|作品ID> [out=...] [limit=N]",
             ),
         ]);
 
@@ -144,7 +142,6 @@ impl Command {
             commands.extend([
                 BotCommand::new("esub", "订阅EH画廊 - /esub <搜索词> [过滤条件]"),
                 BotCommand::new("eunsub", "取消EH订阅 - /eunsub <list中的完整ID>"),
-                BotCommand::new("edl", "下载EH画廊 - /edl <url> [telegraph=on]"),
                 BotCommand::new("estatus", "查看当前聊天的EH下载队列"),
             ]);
         }
@@ -152,7 +149,7 @@ impl Command {
         if has_telegraph {
             commands.push(BotCommand::new(
                 "telegraph",
-                "获取画廊或集合的阅读链接 - /telegraph <链接>",
+                "生成 Telegraph 阅读页 - /telegraph <链接|作品ID> [limit=N]",
             ));
         }
 

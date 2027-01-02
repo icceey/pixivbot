@@ -1,4 +1,5 @@
 use crate::bot::{notifier::ThrottledBot, BotHandler};
+use crate::config::MultiDelivery;
 use crate::db::repo::collection_jobs::ResumeResult;
 use crate::scheduler::{get_chat_if_should_notify, CollectionSource};
 use teloxide::prelude::*;
@@ -13,27 +14,46 @@ impl BotHandler {
         chat_id: ChatId,
         user_id: UserId,
         source: CollectionSource,
-        telegraph: bool,
+        outputs: &[MultiDelivery],
     ) -> ResponseResult<()> {
         let result = async {
             let json = serde_json::to_string(&source)?;
             self.repo
-                .enqueue_collection_job(chat_id.0, user_id.0 as i64, json, telegraph)
+                .enqueue_collection_job_with_outputs(chat_id.0, user_id.0 as i64, json, outputs)
                 .await
         }
         .await;
         let text = match result {
             Ok(_) => {
                 self.collection_wakeup.notify_one();
-                if telegraph {
-                    "已收到链接。稍后会在这里发送阅读链接，每组最多 50 张静态图片。"
-                } else {
-                    "已收到链接。稍后会在这里发送 ZIP 文件，每份最多 50 张静态图片。"
+                match outputs {
+                    [MultiDelivery::Telegraph] => {
+                        "已收到链接。稍后会在这里发送阅读链接，每组最多 50 张静态图片。".to_string()
+                    }
+                    [MultiDelivery::Zip] => {
+                        "已收到链接。稍后会在这里发送 ZIP 文件，每份最多 50 张静态图片。"
+                            .to_string()
+                    }
+                    other => {
+                        let labels: Vec<&str> = other
+                            .iter()
+                            .map(|mode| match mode {
+                                MultiDelivery::Zip => "ZIP",
+                                MultiDelivery::Telegraph => "Telegraph",
+                                MultiDelivery::File => "原图文件",
+                                MultiDelivery::Album => "相册",
+                            })
+                            .collect();
+                        format!(
+                            "已收到链接。稍后会以 {} 方式发送，每组最多 50 张静态图片。",
+                            labels.join(" + ")
+                        )
+                    }
                 }
             }
             Err(e) => {
                 error!("Failed to queue collection for chat {chat_id}: {e:#}");
-                "❌ 暂时无法处理这个链接，请稍后重试。"
+                "❌ 暂时无法处理这个链接，请稍后重试。".to_string()
             }
         };
         bot.send_message(chat_id, text).await?;

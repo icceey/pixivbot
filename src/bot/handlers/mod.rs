@@ -15,12 +15,12 @@ pub use settings::{
 mod subscription;
 pub use subscription::{parse_list_callback_data, ListPaginationAction, LIST_CALLBACK_PREFIX};
 
-// Download handler
-mod download;
-
+// Download & export handlers
 mod booru_download;
 mod collection_export;
 mod collection_input;
+mod download;
+mod export;
 
 pub(crate) use collection_export::COLLECTION_MORE_PREFIX;
 pub(crate) use download::sanitize_filename;
