@@ -1,16 +1,62 @@
-use super::{pixiv_tag::format_settings, ListPaginationAction, PAGE_SIZE};
+use super::{ListPaginationAction, PAGE_SIZE};
 use crate::bot::notifier::ThrottledBot;
 use crate::bot::BotHandler;
-use crate::db::types::{BooruRankingMode, BooruTaskKey, TaskType};
+use crate::db::entities::{subscriptions, tasks};
+use crate::db::types::{BooruRankingMode, BooruTaskKey, EhTaskKey, TaskType};
 use crate::pixiv::model::RankingMode;
 use crate::utils::args;
+use eh_client::EhCategory;
 use teloxide::prelude::*;
 use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode, UserId};
-use teloxide::utils::markdown;
+use teloxide::utils::html;
 use tracing::error;
 
 /// Callback data prefix for list pagination
 pub const LIST_CALLBACK_PREFIX: &str = "list:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelGroup {
+    Pixiv,
+    Booru,
+    Ehentai,
+}
+
+impl ChannelGroup {
+    fn from_task_type(task_type: TaskType) -> Self {
+        match task_type {
+            TaskType::Author | TaskType::Ranking | TaskType::PixivTag => Self::Pixiv,
+            TaskType::BooruTag | TaskType::BooruRanking => Self::Booru,
+            TaskType::Ehentai => Self::Ehentai,
+        }
+    }
+
+    fn sort_order(self) -> u8 {
+        match self {
+            Self::Pixiv => 0,
+            Self::Booru => 1,
+            Self::Ehentai => 2,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Pixiv => "Pixiv",
+            Self::Booru => "Booru",
+            Self::Ehentai => "E-Hentai",
+        }
+    }
+}
+
+fn task_type_sort_order(task_type: TaskType) -> u8 {
+    match task_type {
+        TaskType::Author => 0,
+        TaskType::Ranking => 1,
+        TaskType::PixivTag => 2,
+        TaskType::BooruTag => 3,
+        TaskType::BooruRanking => 4,
+        TaskType::Ehentai => 5,
+    }
+}
 
 impl BotHandler {
     /// 列出当前聊天的所有订阅 (从命令调用，默认第一页)
@@ -53,55 +99,48 @@ impl BotHandler {
         is_channel: bool,
     ) -> ResponseResult<()> {
         match self.repo.list_subscriptions_by_chat(target_chat_id.0).await {
-            Ok(subscriptions) => {
+            Ok(mut subscriptions) => {
                 if subscriptions.is_empty() {
                     let msg = if is_channel {
                         format!(
-                            "📭 频道 `{}` 没有生效的订阅。\n\n使用 `/sub ch={}` 开始订阅！",
+                            "📭 频道 <code>{}</code> 没有生效的订阅。\n\n使用 <code>/sub ch={}</code> 开始订阅！",
                             target_chat_id.0, target_chat_id.0
                         )
                     } else {
-                        "📭 您没有生效的订阅。\n\n使用 `/sub` 开始订阅！".to_string()
+                        "📭 您没有生效的订阅。\n\n使用 <code>/sub</code> 开始订阅！".to_string()
                     };
                     if let Some(mid) = message_id {
                         bot.edit_message_text(reply_chat_id, mid, msg)
-                            .parse_mode(ParseMode::MarkdownV2)
+                            .parse_mode(ParseMode::Html)
                             .await?;
                     } else {
                         bot.send_message(reply_chat_id, msg)
-                            .parse_mode(ParseMode::MarkdownV2)
+                            .parse_mode(ParseMode::Html)
                             .await?;
                     }
                     return Ok(());
                 }
 
-                let (authors, rankings): (Vec<_>, Vec<_>) = subscriptions
-                    .into_iter()
-                    .partition(|(_, task)| task.r#type == TaskType::Author);
+                subscriptions.sort_by_key(|(sub, task)| {
+                    (
+                        ChannelGroup::from_task_type(task.r#type).sort_order(),
+                        task_type_sort_order(task.r#type),
+                        sub.id,
+                    )
+                });
 
-                let all_subscriptions: Vec<_> = rankings.into_iter().chain(authors).collect();
-
-                let total = all_subscriptions.len();
+                let total = subscriptions.len();
                 let total_pages = total.div_ceil(PAGE_SIZE);
                 let page = page.min(total_pages.saturating_sub(1));
 
                 let start = page * PAGE_SIZE;
                 let end = (start + PAGE_SIZE).min(total);
-                let page_subscriptions = &all_subscriptions[start..end];
-                let page_has_booru_subscription = page_subscriptions.iter().any(|(_, task)| {
-                    matches!(
-                        task.r#type,
-                        TaskType::BooruTag | TaskType::BooruPool | TaskType::BooruRanking
-                    )
-                });
-                let page_has_eh_subscription = page_subscriptions
-                    .iter()
-                    .any(|(_, task)| task.r#type == TaskType::Ehentai);
+                let page_subscriptions = &subscriptions[start..end];
 
-                let header = if is_channel {
+                let mut message = if is_channel {
                     if total_pages > 1 {
                         format!(
-                            "📋 *频道* `{}` *的订阅* \\(第 {}/{} 页，共 {} 条\\):\n\n",
+                            "📋 <b>频道</b> <code>{}</code> <b>的订阅</b>（第 {}/{} 页，共 {} 条）\n",
                             target_chat_id.0,
                             page + 1,
                             total_pages,
@@ -109,145 +148,41 @@ impl BotHandler {
                         )
                     } else {
                         format!(
-                            "📋 *频道* `{}` *的订阅* \\(共 {} 条\\):\n\n",
+                            "📋 <b>频道</b> <code>{}</code> <b>的订阅</b>（共 {} 条）\n",
                             target_chat_id.0, total
                         )
                     }
                 } else if total_pages > 1 {
                     format!(
-                        "📋 *您的订阅* \\(第 {}/{} 页，共 {} 条\\):\n\n",
+                        "📋 <b>订阅列表</b>（第 {}/{} 页，共 {} 条）\n",
                         page + 1,
                         total_pages,
                         total
                     )
                 } else {
-                    format!("📋 *您的订阅* \\(共 {} 条\\):\n\n", total)
+                    format!("📋 <b>订阅列表</b>（共 {} 条）\n", total)
                 };
-                let mut message = header;
 
+                let mut current_group: Option<ChannelGroup> = None;
                 for (sub, task) in page_subscriptions {
-                    let (type_emoji, display_info) = if matches!(
-                        task.r#type,
-                        TaskType::BooruTag | TaskType::BooruPool | TaskType::BooruRanking
-                    ) {
-                        booru_list_display(task.r#type, task.author_name.as_deref(), &task.value)
-                    } else {
-                        let type_emoji = match task.r#type {
-                            TaskType::Author => "🎨",
-                            TaskType::Ranking => "📊",
-                            TaskType::PixivTag => "🔥",
-                            TaskType::BooruTag | TaskType::BooruPool | TaskType::BooruRanking => {
-                                unreachable!("booru task types are handled above")
-                            }
-                            TaskType::Ehentai => "📖",
-                        };
+                    let group = ChannelGroup::from_task_type(task.r#type);
+                    if current_group != Some(group) {
+                        message.push_str(&format!("\n<b>▎{}</b>\n", group.title()));
+                        current_group = Some(group);
+                    }
+                    message.push_str(&format_subscription_entry(sub, task));
+                }
 
-                        let display_info = if task.r#type == TaskType::Author {
-                            if let Some(ref name) = task.author_name {
-                                format!("{} \\| ID: `{}`", markdown::escape(name), task.value)
-                            } else {
-                                format!("ID: `{}`", task.value)
-                            }
-                        } else if task.r#type == TaskType::Ranking {
-                            match RankingMode::from_str(&task.value) {
-                                Some(mode) => {
-                                    format!(
-                                        "排行榜 \\({}\\) \\| MODE: `{}`",
-                                        mode.display_name(),
-                                        mode.as_str()
-                                    )
-                                }
-                                None => {
-                                    format!(
-                                        "排行榜 \\({}\\) \\| MODE: `{}`",
-                                        task.value.replace('_', "\\_"),
-                                        task.value
-                                    )
-                                }
-                            }
-                        } else if task.r#type == TaskType::PixivTag {
-                            let settings = match self.repo.pixiv_tag_settings(sub.id).await {
-                                Ok(Some(settings)) => format_settings(&settings),
-                                Ok(None) => "配置缺失".to_string(),
-                                Err(e) => {
-                                    error!("Failed to read tag settings: {:#}", e);
-                                    "配置暂时无法读取".to_string()
-                                }
-                            };
-                            format!(
-                                "标签热榜 `{}`：{}",
-                                escape_markdown_code(&task.value),
-                                markdown::escape(&settings)
-                            )
-                        } else {
-                            format!("ID: `{}`", escape_markdown_code(&task.value))
-                        };
-                        (type_emoji, display_info)
-                    };
-
-                    let filter_info = if !sub.filter_tags.is_empty() {
-                        format!("\n  🏷 {}", sub.filter_tags.format_for_display())
-                    } else {
-                        String::new()
-                    };
-
-                    let booru_filter_info = if let Some(ref bf) = sub.booru_filter {
-                        if !bf.is_empty() {
-                            format!("\n  🔍 {}", markdown::escape(&bf.format_for_display()))
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-
+                if is_channel {
                     message.push_str(&format!(
-                        "{} {}{}{}\n",
-                        type_emoji, display_info, filter_info, booru_filter_info
+                        "\n💡 退订：<code>/unsub ch={} #id</code>（支持多个 <code>#id</code> 跨渠道退订）",
+                        target_chat_id.0
                     ));
-                }
-
-                let mut unsubscribe_hints = if is_channel {
-                    vec![
-                        format!("/unsub ch={} <id>", target_chat_id.0),
-                        format!("/unsubrank ch={} <mode>", target_chat_id.0),
-                    ]
                 } else {
-                    vec!["/unsub <id>".to_string(), "/unsubrank <mode>".to_string()]
-                };
-                if page_subscriptions
-                    .iter()
-                    .any(|(_, task)| task.r#type == TaskType::PixivTag)
-                {
-                    unsubscribe_hints.push(if is_channel {
-                        format!("/unsubtag ch={} <标签搜索词>", target_chat_id.0)
-                    } else {
-                        "/unsubtag <标签搜索词>".to_string()
-                    });
+                    message.push_str(
+                        "\n💡 退订：<code>/unsub #id</code>（支持多个 <code>#id</code> 跨渠道退订）",
+                    );
                 }
-                if page_has_booru_subscription {
-                    unsubscribe_hints.push(if is_channel {
-                        format!("/bunsub ch={} <ID>", target_chat_id.0)
-                    } else {
-                        "/bunsub <ID>".to_string()
-                    });
-                }
-                if page_has_eh_subscription {
-                    unsubscribe_hints.push(if is_channel {
-                        format!("/eunsub ch={} <ID>", target_chat_id.0)
-                    } else {
-                        "/eunsub <ID>".to_string()
-                    });
-                }
-                message.push_str("\n💡 使用 ");
-                message.push_str(
-                    &unsubscribe_hints
-                        .iter()
-                        .map(|hint| format!("`{}`", escape_markdown_code(hint)))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
-                message.push_str(" 取消订阅；ID 为代码格式内容，无需反引号");
 
                 let keyboard = if total_pages > 1 {
                     Some(build_pagination_keyboard(
@@ -262,14 +197,14 @@ impl BotHandler {
 
                 if let Some(mid) = message_id {
                     let mut req = bot.edit_message_text(reply_chat_id, mid, &message);
-                    req = req.parse_mode(ParseMode::MarkdownV2);
+                    req = req.parse_mode(ParseMode::Html);
                     if let Some(kb) = keyboard {
                         req = req.reply_markup(kb);
                     }
                     req.await?;
                 } else {
                     let mut req = bot.send_message(reply_chat_id, &message);
-                    req = req.parse_mode(ParseMode::MarkdownV2);
+                    req = req.parse_mode(ParseMode::Html);
                     if let Some(kb) = keyboard {
                         req = req.reply_markup(kb);
                     }
@@ -291,6 +226,161 @@ impl BotHandler {
     }
 }
 
+fn format_subscription_entry(sub: &subscriptions::Model, task: &tasks::Model) -> String {
+    let mut entry = format!("<code>#{}</code> {}\n", sub.id, format_task_target(task));
+
+    let filter_summary = format_subscription_filters(sub, task);
+    if !filter_summary.is_empty() {
+        entry.push_str(&format!("    过滤：{}\n", html::escape(&filter_summary)));
+    }
+
+    if !sub.delivery.is_empty() {
+        let delivery_summary = sub.delivery.format_for_display();
+        if !delivery_summary.is_empty() {
+            entry.push_str(&format!("    投递：{}\n", html::escape(&delivery_summary)));
+        }
+    }
+
+    entry
+}
+
+fn format_task_target(task: &tasks::Model) -> String {
+    match task.r#type {
+        TaskType::Author => {
+            if let Some(ref name) = task.author_name {
+                format!(
+                    "画师 {}（<code>{}</code>）",
+                    html::escape(name),
+                    html::escape(&task.value)
+                )
+            } else {
+                format!("画师 <code>{}</code>", html::escape(&task.value))
+            }
+        }
+        TaskType::Ranking => match RankingMode::from_str(&task.value) {
+            Some(mode) => format!(
+                "排行榜 {}（<code>{}</code>）",
+                html::escape(mode.display_name()),
+                html::escape(mode.as_str())
+            ),
+            None => format!("排行榜 <code>{}</code>", html::escape(&task.value)),
+        },
+        TaskType::PixivTag => format!("标签热榜 {}", html::escape(&task.value)),
+        TaskType::BooruTag => match BooruTaskKey::parse(&task.value) {
+            Some(key) if key.tags.is_empty() => {
+                format!("标签 {}（全站）", html::escape(&key.site))
+            }
+            Some(key) => format!(
+                "标签 {}:{}",
+                html::escape(&key.site),
+                html::escape(&key.tags)
+            ),
+            None => format!(
+                "标签 {}",
+                html::escape(task.author_name.as_deref().unwrap_or(&task.value))
+            ),
+        },
+        TaskType::BooruRanking => match BooruTaskKey::parse(&task.value) {
+            Some(key) => match key.ranking {
+                Some(BooruRankingMode::Popular(scale)) => format!(
+                    "热门榜 {}:{}",
+                    html::escape(&key.site),
+                    html::escape(scale.as_str())
+                ),
+                Some(BooruRankingMode::Orderby(kind)) if key.tags.is_empty() => format!(
+                    "排序 {}（全站 · order={}）",
+                    html::escape(&key.site),
+                    html::escape(kind.as_str())
+                ),
+                Some(BooruRankingMode::Orderby(kind)) => format!(
+                    "排序 {}:{}（order={}）",
+                    html::escape(&key.site),
+                    html::escape(&key.tags),
+                    html::escape(kind.as_str())
+                ),
+                Some(BooruRankingMode::Interval(iv)) => {
+                    format!("随机 {}:{}", html::escape(&key.site), html::escape(&iv))
+                }
+                None => format!("排行 {}", html::escape(&task.value)),
+            },
+            None => format!(
+                "排行 {}",
+                html::escape(task.author_name.as_deref().unwrap_or(&task.value))
+            ),
+        },
+        TaskType::Ehentai => match EhTaskKey::parse(&task.value) {
+            Some(key) => format!("搜索 {}", html::escape(&key.query)),
+            None => format!("搜索 {}", html::escape(&task.value)),
+        },
+    }
+}
+
+fn format_subscription_filters(sub: &subscriptions::Model, task: &tasks::Model) -> String {
+    let mut parts = Vec::new();
+
+    match task.r#type {
+        TaskType::PixivTag => match sub.pixiv_tag_filter() {
+            Some(filter) => {
+                let text = filter.format_for_display();
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            None => parts.push("配置缺失".to_string()),
+        },
+        TaskType::BooruTag | TaskType::BooruRanking => {
+            if let Some(bf) = sub.booru_filter() {
+                if !bf.is_empty() {
+                    parts.push(bf.format_for_display());
+                }
+            }
+        }
+        TaskType::Ehentai => {
+            if let Some(ef) = sub.eh_filter() {
+                if !ef.is_empty() {
+                    parts.push(ef.format_for_display());
+                }
+            }
+            if let Some(key) = EhTaskKey::parse(&task.value) {
+                if key.category_bitmask != 0 {
+                    let cats = format_eh_categories(key.category_bitmask);
+                    if !cats.is_empty() {
+                        parts.push(format!("分类 {cats}"));
+                    }
+                }
+            }
+        }
+        TaskType::Author | TaskType::Ranking => {}
+    }
+
+    if !sub.filter_tags.is_empty() {
+        parts.push(sub.filter_tags.format_plain());
+    }
+
+    parts.join(" · ")
+}
+
+fn format_eh_categories(bitmask: u32) -> String {
+    const CATEGORIES: [(EhCategory, &str); 10] = [
+        (EhCategory::Doujinshi, "doujinshi"),
+        (EhCategory::Manga, "manga"),
+        (EhCategory::ArtistCG, "artistcg"),
+        (EhCategory::GameCG, "gamecg"),
+        (EhCategory::Western, "western"),
+        (EhCategory::NonH, "nonh"),
+        (EhCategory::ImageSet, "imageset"),
+        (EhCategory::Cosplay, "cosplay"),
+        (EhCategory::AsianPorn, "asianporn"),
+        (EhCategory::Misc, "misc"),
+    ];
+    CATEGORIES
+        .iter()
+        .filter(|(cat, _)| (bitmask & (*cat as u32)) != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn build_list_callback_data(page: usize, target_chat_id: ChatId, is_channel: bool) -> String {
     format!(
         "{}{page}:{}:{}",
@@ -298,53 +388,6 @@ fn build_list_callback_data(page: usize, target_chat_id: ChatId, is_channel: boo
         target_chat_id.0,
         if is_channel { 1 } else { 0 }
     )
-}
-
-fn booru_list_display(
-    task_type: TaskType,
-    author_name: Option<&str>,
-    task_value: &str,
-) -> (&'static str, String) {
-    let type_emoji = match task_type {
-        TaskType::BooruTag => "🏷",
-        TaskType::BooruPool => "📦",
-        TaskType::BooruRanking => booru_ranking_list_emoji(task_value),
-        TaskType::Author | TaskType::Ranking | TaskType::PixivTag | TaskType::Ehentai => {
-            unreachable!("not a booru task type")
-        }
-    };
-
-    let display_info = if let Some(name) = author_name {
-        format!(
-            "{} \\| `{}`",
-            markdown::escape(name),
-            escape_markdown_code(task_value)
-        )
-    } else {
-        let label = match task_type {
-            TaskType::BooruTag => "标签",
-            TaskType::BooruPool => "Pool",
-            TaskType::BooruRanking => "排行",
-            TaskType::Author | TaskType::Ranking | TaskType::PixivTag | TaskType::Ehentai => {
-                unreachable!("not a booru task type")
-            }
-        };
-
-        format!("{}: `{}`", label, escape_markdown_code(task_value))
-    };
-
-    (type_emoji, display_info)
-}
-
-fn escape_markdown_code(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('`', "\\`")
-}
-
-fn booru_ranking_list_emoji(task_value: &str) -> &'static str {
-    match BooruTaskKey::parse(task_value).and_then(|key| key.ranking) {
-        Some(BooruRankingMode::Interval(_)) => "🎲",
-        _ => "🏆",
-    }
 }
 
 pub fn parse_list_callback_data(callback_data: &str) -> Option<ListPaginationAction> {

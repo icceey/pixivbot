@@ -1,6 +1,7 @@
 use crate::bot::{notifier::ThrottledBot, BotHandler};
-use crate::db::repo::pixiv_tag::TagSettings;
-use crate::db::types::{TagFilter, TaskType};
+use crate::db::types::{
+    DeliveryPreference, PixivTagFilter, SubscriptionFilter, TagFilter, TaskType,
+};
 use crate::utils::args;
 use teloxide::prelude::*;
 use teloxide::types::UserId;
@@ -8,7 +9,9 @@ use tracing::error;
 
 const USAGE: &str = "用法：/subtag [ch=<频道ID>] <单个精确标签> [v=<浏览量>] [b=<收藏量>] [p=<收藏率>] [l=<图片数>] [+tag -tag]";
 
-fn parse_subscription(remaining: &str) -> Result<(String, TagSettings, TagFilter), &'static str> {
+fn parse_subscription(
+    remaining: &str,
+) -> Result<(String, PixivTagFilter, TagFilter), &'static str> {
     let mut params = Vec::new();
     let mut words = Vec::new();
     let mut filters = Vec::new();
@@ -46,27 +49,15 @@ fn parse_subscription(remaining: &str) -> Result<(String, TagSettings, TagFilter
         .map(str::parse)
         .transpose()
         .map_err(|_| "浏览量须为正整数")?;
-    if min_views.is_some_and(|value| value <= 0) {
-        return Err("浏览量须为正整数");
-    }
     let min_bookmarks: Option<i64> = bookmarks
         .map(str::parse)
         .transpose()
         .map_err(|_| "收藏阈值须为正整数")?;
-    if min_bookmarks.is_some_and(|value| value <= 0) {
-        return Err("收藏阈值须为正整数");
-    }
     let mut min_bookmark_rate: Option<f64> = rate
         .map(str::parse)
         .transpose()
         .map_err(|_| "收藏率须为 0 到 1 之间的小数，例如 p=0.15 表示 15%")?;
-    if min_bookmark_rate.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
-        return Err("收藏率须为 0 到 1 之间的小数，例如 p=0.15 表示 15%");
-    }
-    if min_views.is_none() && min_bookmarks.is_none() {
-        if min_bookmark_rate.is_some() {
-            return Err("请至少设置浏览量 v 或收藏量 b");
-        }
+    if min_views.is_none() && min_bookmarks.is_none() && min_bookmark_rate.is_none() {
         min_views = Some(3000);
         min_bookmark_rate = Some(0.15);
     }
@@ -74,36 +65,15 @@ fn parse_subscription(remaining: &str) -> Result<(String, TagSettings, TagFilter
         .map(str::parse)
         .transpose()
         .map_err(|_| "图片数量须为正整数")?;
-    if max_pages.is_some_and(|value| value <= 0) {
-        return Err("图片数量须为正整数");
-    }
-    Ok((
-        query,
-        TagSettings {
-            min_views,
-            min_bookmarks,
-            min_bookmark_rate,
-            max_pages,
-        },
-        TagFilter::parse_from_args(&filters),
-    ))
-}
 
-pub(super) fn format_settings(settings: &TagSettings) -> String {
-    let mut conditions = Vec::new();
-    if let Some(min) = settings.min_views {
-        conditions.push(format!("浏览 ≥ {min}"));
-    }
-    if let Some(min) = settings.min_bookmarks {
-        conditions.push(format!("收藏 ≥ {min}"));
-    }
-    if let Some(min) = settings.min_bookmark_rate {
-        conditions.push(format!("收藏率 ≥ {min}"));
-    }
-    if let Some(limit) = settings.max_pages {
-        conditions.push(format!("图片 ≤ {limit}"));
-    }
-    conditions.join("，")
+    let tag_filter = PixivTagFilter {
+        min_views,
+        min_bookmarks,
+        min_bookmark_rate,
+        max_pages,
+    };
+    tag_filter.validate()?;
+    Ok((query, tag_filter, TagFilter::parse_from_args(&filters)))
 }
 
 impl BotHandler {
@@ -120,7 +90,7 @@ impl BotHandler {
         }
 
         let parsed = args::parse_args(&args_str);
-        let (query, settings, filter) = match parse_subscription(parsed.remaining) {
+        let (query, tag_filter, filter) = match parse_subscription(parsed.remaining) {
             Ok(value) => value,
             Err(reason) => {
                 bot.send_message(
@@ -151,18 +121,19 @@ impl BotHandler {
                 return Ok(());
             }
         };
-        let result = async {
-            let task = self
-                .repo
-                .get_or_create_task(TaskType::PixivTag, query.clone(), None)
-                .await?;
-            self.repo
-                .upsert_pixiv_tag_subscription(target.0, task.id, filter, &settings)
-                .await
-        }
-        .await;
-        match result {
-            Ok(()) => {
+        match self
+            .create_or_update_subscription(
+                target.0,
+                TaskType::PixivTag,
+                &query,
+                None,
+                filter,
+                Some(SubscriptionFilter::PixivTag(tag_filter.clone())),
+                DeliveryPreference::default(),
+            )
+            .await
+        {
+            Ok(_) => {
                 let channel = if is_channel {
                     format!("\n📢 频道：{}", target.0)
                 } else {
@@ -172,7 +143,7 @@ impl BotHandler {
                     chat_id,
                     format!(
                         "✅ 已订阅标签热榜：{query}\n筛选条件：{}{channel}",
-                        format_settings(&settings)
+                        tag_filter.format_for_display()
                     ),
                 )
                 .await?;

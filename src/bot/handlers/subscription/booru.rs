@@ -1,7 +1,8 @@
 use crate::bot::notifier::ThrottledBot;
 use crate::bot::BotHandler;
 use crate::db::types::{
-    BooruFilter, BooruRankingMode, BooruTaskKey, OrderbyKind, TagFilter, TaskType,
+    BooruFilter, BooruRankingMode, BooruTaskKey, DeliveryPreference, OrderbyKind,
+    SubscriptionFilter, TagFilter, TaskType,
 };
 use crate::utils::args;
 use crate::utils::duration::{duration_to_key, parse_duration};
@@ -188,14 +189,17 @@ impl BotHandler {
             format!("{}:{}", site_name, tags)
         };
 
+        let filter_config =
+            (!booru_filter.is_empty()).then_some(SubscriptionFilter::Booru(booru_filter.clone()));
         match self
-            .create_booru_subscription(
+            .create_or_update_subscription(
                 target_chat_id.0,
                 task_type,
                 &task_value,
                 Some(&display_name),
                 tag_filter.clone(),
-                booru_filter.clone(),
+                filter_config,
+                DeliveryPreference::default(),
             )
             .await
         {
@@ -691,14 +695,17 @@ impl BotHandler {
 
         let display_name = format!("{} ({})", site_name, scale.as_str());
 
+        let filter_config =
+            (!booru_filter.is_empty()).then_some(SubscriptionFilter::Booru(booru_filter.clone()));
         match self
-            .create_booru_subscription(
+            .create_or_update_subscription(
                 target_chat_id.0,
                 TaskType::BooruRanking,
                 &task_value,
                 Some(&display_name),
                 tag_filter.clone(),
-                booru_filter.clone(),
+                filter_config,
+                DeliveryPreference::default(),
             )
             .await
         {
@@ -864,14 +871,17 @@ impl BotHandler {
         .to_task_value();
         let display_name = format!("{} (interval:{})", site_name, interval_str);
 
+        let filter_config =
+            (!booru_filter.is_empty()).then_some(SubscriptionFilter::Booru(booru_filter.clone()));
         match self
-            .create_booru_subscription(
+            .create_or_update_subscription(
                 target_chat_id.0,
                 TaskType::BooruRanking,
                 &task_value,
                 Some(&display_name),
                 tag_filter.clone(),
-                booru_filter.clone(),
+                filter_config,
+                DeliveryPreference::default(),
             )
             .await
         {

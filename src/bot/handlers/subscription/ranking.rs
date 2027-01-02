@@ -1,6 +1,6 @@
 use crate::bot::notifier::ThrottledBot;
 use crate::bot::BotHandler;
-use crate::db::types::{TagFilter, TaskType};
+use crate::db::types::{DeliveryPreference, TagFilter, TaskType};
 use crate::pixiv::model::RankingMode;
 use crate::utils::args;
 use teloxide::prelude::*;
@@ -75,12 +75,14 @@ impl BotHandler {
         let filter_tags = TagFilter::parse_from_args(&parts[1..]);
 
         match self
-            .create_subscription(
+            .create_or_update_subscription(
                 target_chat_id.0,
                 TaskType::Ranking,
                 mode.as_str(),
                 None,
                 filter_tags.clone(),
+                None,
+                DeliveryPreference::default(),
             )
             .await
         {

@@ -94,6 +94,20 @@ impl TagFilter {
         self.include.is_empty() && self.exclude.is_empty()
     }
 
+    /// Format for display in plain text (for HTML escaping or non-MarkdownV2 contexts).
+    ///
+    /// Returns a string like `+tag1 +tag2 -tag3`.
+    pub fn format_plain(&self) -> String {
+        let mut parts = Vec::new();
+        for tag in &self.include {
+            parts.push(format!("+{tag}"));
+        }
+        for tag in &self.exclude {
+            parts.push(format!("-{tag}"));
+        }
+        parts.join(" ")
+    }
+
     /// Format for display in Telegram messages (MarkdownV2 escaped).
     ///
     /// Returns a string like `\+tag1 \+tag2 \-tag3`

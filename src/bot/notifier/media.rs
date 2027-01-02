@@ -146,6 +146,41 @@ impl Notifier {
         Ok(message.id.0)
     }
 
+    /// 下载单个原图并作为未压缩文件发送（`sendDocument`，Telegram 协议不支持文档 spoiler），返回消息 ID
+    pub async fn notify_with_document_url(
+        &self,
+        chat_id: ChatId,
+        image_url: &str,
+        filename: &str,
+        caption: Option<&str>,
+        silent: bool,
+    ) -> Result<i32> {
+        if let Err(e) = self
+            .bot
+            .send_chat_action(chat_id, teloxide::types::ChatAction::UploadDocument)
+            .await
+        {
+            tracing::warn!("Failed to set chat action for chat {}: {:#}", chat_id, e);
+        }
+        let local_path = self
+            .downloader
+            .download(image_url)
+            .await
+            .context("Document image download failed")?;
+        let mut req = self.bot.send_document(
+            chat_id,
+            InputFile::file(&local_path).file_name(filename.to_string()),
+        );
+        if silent {
+            req = req.disable_notification(true);
+        }
+        if let Some(c) = caption {
+            req = req.caption(c).parse_mode(ParseMode::MarkdownV2);
+        }
+        let message = req.await.context("Send document failed")?;
+        Ok(message.id.0)
+    }
+
     /// 发送纯文本消息并返回消息ID
     ///
     /// 用于发送 Telegraph 链接等。text 使用 MarkdownV2 格式。

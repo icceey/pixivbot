@@ -4,7 +4,7 @@ use crate::bot::notifier::{DownloadButtonConfig, Notifier, ThrottledBot};
 use crate::bot::Command;
 use crate::config::EhentaiConfig;
 use crate::db::repo::Repo;
-use crate::db::types::{TagFilter, TaskType, UserRole};
+use crate::db::types::{DeliveryPreference, TagFilter, TaskType, UserRole};
 use crate::pixiv::client::PixivClient;
 use crate::utils::caption;
 use booru_client::PopularScale;
@@ -343,39 +343,30 @@ impl BotHandler {
         };
 
         match self
-            .repo
-            .get_or_create_task(
+            .create_or_update_subscription(
+                chat_id.0,
                 TaskType::Author,
-                user_id.to_string(),
-                Some(author.name.clone()),
+                &user_id.to_string(),
+                Some(&author.name),
+                TagFilter::default(),
+                None,
+                DeliveryPreference::default(),
             )
             .await
         {
-            Ok(task) => {
-                match self
-                    .repo
-                    .upsert_subscription(chat_id.0, task.id, TagFilter::default())
-                    .await
-                {
-                    Ok(_) => {
-                        let message = format!(
-                            "✅ 成功订阅作者 *{}* \\(ID: `{}`\\)",
-                            markdown::escape(&author.name),
-                            user_id
-                        );
-                        bot.send_message(chat_id, message)
-                            .parse_mode(ParseMode::MarkdownV2)
-                            .await?;
-                    }
-                    Err(e) => {
-                        error!("Failed to create subscription for {}: {:#}", user_id, e);
-                        bot.send_message(chat_id, "❌ 创建订阅失败").await?;
-                    }
-                }
+            Ok(_) => {
+                let message = format!(
+                    "✅ 成功订阅作者 *{}* \\(ID: `{}`\\)",
+                    markdown::escape(&author.name),
+                    user_id
+                );
+                bot.send_message(chat_id, message)
+                    .parse_mode(ParseMode::MarkdownV2)
+                    .await?;
             }
             Err(e) => {
-                error!("Failed to create task for {}: {:#}", user_id, e);
-                bot.send_message(chat_id, "❌ 创建任务失败").await?;
+                error!("Failed to create subscription for {}: {:#}", user_id, e);
+                bot.send_message(chat_id, "❌ 创建订阅失败").await?;
             }
         }
 

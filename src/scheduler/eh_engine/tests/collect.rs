@@ -19,26 +19,28 @@ async fn inclusive_rating_survives_shared_strict_filter_aggregation() {
     active.next_poll_at = Set(Local::now().naive_local() - chrono::Duration::seconds(1));
     active.update(repo.db()).await.unwrap();
 
-    repo.upsert_eh_subscription(
+    repo.upsert_subscription(
         -100,
         task_id,
         crate::db::types::TagFilter::default(),
-        Some(EhFilter {
+        Some(crate::db::types::SubscriptionFilter::Ehentai(EhFilter {
             min_rating: Some(4.5),
             ..Default::default()
-        }),
+        })),
+        crate::db::types::DeliveryPreference::default(),
     )
     .await
     .unwrap();
-    repo.upsert_eh_subscription(
+    repo.upsert_subscription(
         -200,
         task_id,
         crate::db::types::TagFilter::default(),
-        Some(EhFilter {
+        Some(crate::db::types::SubscriptionFilter::Ehentai(EhFilter {
             min_rating: Some(4.5),
             min_rating_strict: true,
             ..Default::default()
-        }),
+        })),
+        crate::db::types::DeliveryPreference::default(),
     )
     .await
     .unwrap();
@@ -120,9 +122,15 @@ async fn test_collect_overflow_pending_enqueued_on_next_tick() {
     active.next_poll_at = Set(chrono::Local::now().naive_local() - chrono::Duration::seconds(1));
     active.update(repo.db()).await.unwrap();
 
-    repo.upsert_eh_subscription(-100, task_id, crate::db::types::TagFilter::default(), None)
-        .await
-        .unwrap();
+    repo.upsert_subscription(
+        -100,
+        task_id,
+        crate::db::types::TagFilter::default(),
+        None,
+        crate::db::types::DeliveryPreference::default(),
+    )
+    .await
+    .unwrap();
 
     let eh_server = MockServer::start().await;
 
@@ -204,9 +212,15 @@ async fn collect_ledgered_gallery_does_not_consume_enqueue_slot() {
         )
         .await
         .unwrap();
-    repo.upsert_eh_subscription(-100, task.id, crate::db::types::TagFilter::default(), None)
-        .await
-        .unwrap();
+    repo.upsert_subscription(
+        -100,
+        task.id,
+        crate::db::types::TagFilter::default(),
+        None,
+        crate::db::types::DeliveryPreference::default(),
+    )
+    .await
+    .unwrap();
     let sub = repo
         .list_subscriptions_by_task(task.id)
         .await
@@ -314,9 +328,15 @@ async fn backlog_ledgered_gallery_does_not_consume_enqueue_slot() {
         )
         .await
         .unwrap();
-    repo.upsert_eh_subscription(-100, task.id, crate::db::types::TagFilter::default(), None)
-        .await
-        .unwrap();
+    repo.upsert_subscription(
+        -100,
+        task.id,
+        crate::db::types::TagFilter::default(),
+        None,
+        crate::db::types::DeliveryPreference::default(),
+    )
+    .await
+    .unwrap();
     let sub = repo
         .list_subscriptions_by_task(task.id)
         .await
@@ -366,7 +386,7 @@ async fn backlog_ledgered_gallery_does_not_consume_enqueue_slot() {
     };
 
     let (_, state, remaining_slots) = engine
-        .drain_pending_backlog(&sub, state, 1, true)
+        .drain_pending_backlog(&sub, state, 1, true, true)
         .await
         .unwrap();
 
@@ -416,9 +436,15 @@ async fn test_collect_drains_pending_backlog_before_search_failure() {
     active.next_poll_at = Set(chrono::Local::now().naive_local() - chrono::Duration::seconds(1));
     active.update(repo.db()).await.unwrap();
 
-    repo.upsert_eh_subscription(-100, task_id, crate::db::types::TagFilter::default(), None)
-        .await
-        .unwrap();
+    repo.upsert_subscription(
+        -100,
+        task_id,
+        crate::db::types::TagFilter::default(),
+        None,
+        crate::db::types::DeliveryPreference::default(),
+    )
+    .await
+    .unwrap();
     let sub = repo
         .list_subscriptions_by_task(task_id)
         .await
@@ -500,12 +526,24 @@ async fn empty_search_preserves_existing_subscription_cursor() {
     active.next_poll_at = Set(chrono::Local::now().naive_local() - chrono::Duration::seconds(1));
     active.update(repo.db()).await.unwrap();
 
-    repo.upsert_eh_subscription(-100, task_id, crate::db::types::TagFilter::default(), None)
-        .await
-        .unwrap();
-    repo.upsert_eh_subscription(-200, task_id, crate::db::types::TagFilter::default(), None)
-        .await
-        .unwrap();
+    repo.upsert_subscription(
+        -100,
+        task_id,
+        crate::db::types::TagFilter::default(),
+        None,
+        crate::db::types::DeliveryPreference::default(),
+    )
+    .await
+    .unwrap();
+    repo.upsert_subscription(
+        -200,
+        task_id,
+        crate::db::types::TagFilter::default(),
+        None,
+        crate::db::types::DeliveryPreference::default(),
+    )
+    .await
+    .unwrap();
     let subs = repo.list_subscriptions_by_task(task_id).await.unwrap();
     let existing = subs.iter().find(|s| s.chat_id == -100).unwrap();
     repo.update_subscription_latest_data(
@@ -584,9 +622,15 @@ async fn test_collect_enqueue_failure_persists_failed_and_remaining_backlog() {
     active.next_poll_at = Set(chrono::Local::now().naive_local() - chrono::Duration::seconds(1));
     active.update(repo.db()).await.unwrap();
 
-    repo.upsert_eh_subscription(-100, task_id, crate::db::types::TagFilter::default(), None)
-        .await
-        .unwrap();
+    repo.upsert_subscription(
+        -100,
+        task_id,
+        crate::db::types::TagFilter::default(),
+        None,
+        crate::db::types::DeliveryPreference::default(),
+    )
+    .await
+    .unwrap();
 
     let eh_server = MockServer::start().await;
     mock_eh_search_with_four_galleries(&eh_server).await;

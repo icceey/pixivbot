@@ -1,9 +1,9 @@
 use crate::bot::notifier::Notifier;
-use crate::config::PixivConfig;
+use crate::config::{ImageSize, PixivConfig, SingleDelivery};
 use crate::db::entities::{chats, subscriptions, tasks};
-use crate::db::repo::pixiv_tag::{TagDelivery, TagScan, TagSettings};
+use crate::db::repo::pixiv_tag::{TagDelivery, TagScan};
 use crate::db::repo::Repo;
-use crate::db::types::TaskType;
+use crate::db::types::{PixivTagFilter, TaskType};
 use crate::pixiv::client::{PixivClient, SEARCH_TIMEZONE};
 use crate::scheduler::helpers::{
     apply_subscription_tag_filter, get_chat_if_should_notify, process_illust_push,
@@ -11,7 +11,7 @@ use crate::scheduler::helpers::{
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Days, Local, NaiveDate, TimeZone, Utc};
-use pixiv_client::{Illust, ImageSize};
+use pixiv_client::Illust;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::time::{sleep, Duration};
@@ -32,6 +32,7 @@ pub struct PixivTagEngine {
     min_interval_sec: i64,
     max_interval_sec: i64,
     image_size: ImageSize,
+    default_single: Vec<SingleDelivery>,
 }
 
 impl PixivTagEngine {
@@ -53,7 +54,8 @@ impl PixivTagEngine {
             scan_pages: config.tag_scan_pages,
             min_interval_sec: i64::from(config.tag_scan_min_interval_minutes) * 60,
             max_interval_sec: i64::from(config.tag_scan_max_interval_minutes) * 60,
-            image_size: config.image_size.to_pixiv_image_size(),
+            image_size: config.image_size,
+            default_single: config.default_single.clone(),
         }
     }
 
@@ -160,13 +162,13 @@ impl PixivTagEngine {
     ) -> Result<()> {
         let mut subscriptions = Vec::new();
         for sub in self.repo.list_subscriptions_by_task(task.id).await? {
-            let Some(settings) = self.repo.pixiv_tag_settings(sub.id).await? else {
+            let Some(filter) = sub.pixiv_tag_filter().cloned() else {
                 continue;
             };
             let Some(chat) = get_chat_if_should_notify(&self.repo, sub.chat_id).await? else {
                 continue;
             };
-            subscriptions.push((sub, settings, chat));
+            subscriptions.push((sub, filter, chat));
         }
         if subscriptions.is_empty() {
             return Ok(());
@@ -207,10 +209,10 @@ impl PixivTagEngine {
                     .pixiv_tag_deliveries_due(sub.id, Utc::now().timestamp())
                     .await?
                 {
-                    if !self.repo.subscription_exists(sub.id).await? {
+                    let Some(current_sub) = self.repo.get_subscription_by_id(sub.id).await? else {
                         break;
-                    }
-                    self.send_delivery(&sub, &chat, delivery).await?;
+                    };
+                    self.send_delivery(&current_sub, &chat, delivery).await?;
                 }
                 sleep(Duration::from_millis(INTER_SUBSCRIPTION_DELAY_MS)).await;
                 Ok(())
@@ -228,7 +230,7 @@ impl PixivTagEngine {
 
     async fn enqueue_eligible(
         &self,
-        subscriptions: &[(subscriptions::Model, TagSettings, chats::Model)],
+        subscriptions: &[(subscriptions::Model, PixivTagFilter, chats::Model)],
         illust: &Illust,
         created_at: i64,
         now: i64,
@@ -236,8 +238,8 @@ impl PixivTagEngine {
         if !illust.visible || created_at > now || now - created_at > self.window_hours * 3600 {
             return Ok(());
         }
-        for (sub, settings, chat) in subscriptions {
-            if !matches_settings(illust, settings) {
+        for (sub, filter, chat) in subscriptions {
+            if !filter.matches(illust) {
                 continue;
             }
             if !apply_subscription_tag_filter(sub, chat, [illust]).is_empty() {
@@ -252,7 +254,7 @@ impl PixivTagEngine {
     async fn scan(
         &self,
         task: &tasks::Model,
-        subscriptions: &[(subscriptions::Model, TagSettings, chats::Model)],
+        subscriptions: &[(subscriptions::Model, PixivTagFilter, chats::Model)],
         scan: &mut TagScan,
         now: DateTime<Utc>,
     ) -> Result<()> {
@@ -296,10 +298,10 @@ impl PixivTagEngine {
         mut delivery: TagDelivery,
     ) -> Result<()> {
         let illust: Illust = serde_json::from_str(&delivery.illust)?;
-        let Some(settings) = self.repo.pixiv_tag_settings(sub.id).await? else {
+        let Some(filter) = sub.pixiv_tag_filter() else {
             return Ok(());
         };
-        if !matches_settings(&illust, &settings)
+        if !filter.matches(&illust)
             || apply_subscription_tag_filter(sub, chat, [&illust]).is_empty()
         {
             self.repo.delete_pixiv_tag_delivery(&delivery).await?;
@@ -311,8 +313,9 @@ impl PixivTagEngine {
             &self.pixiv,
             chat,
             &illust,
-            sub.id,
+            sub,
             self.image_size,
+            &self.default_single,
         )
         .await;
         let done = match result {
@@ -337,21 +340,6 @@ impl PixivTagEngine {
             .save_pixiv_tag_delivery(&delivery, done, Utc::now().timestamp() + delay)
             .await
     }
-}
-
-fn matches_settings(illust: &Illust, settings: &TagSettings) -> bool {
-    settings
-        .min_views
-        .is_none_or(|min| illust.total_view >= min as u64)
-        && settings
-            .min_bookmarks
-            .is_none_or(|min| illust.total_bookmarks >= min as u64)
-        && settings.min_bookmark_rate.is_none_or(|min| {
-            illust.total_view > 0 && illust.total_bookmarks as f64 / illust.total_view as f64 >= min
-        })
-        && settings
-            .max_pages
-            .is_none_or(|limit| i64::from(illust.page_count) <= limit)
 }
 
 fn jst_day_start_timestamp(date: NaiveDate) -> Result<i64> {

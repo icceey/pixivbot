@@ -1,6 +1,7 @@
 use crate::bot::notifier::{
     BatchSendResult, ContinuationNumbering, DownloadButtonConfig, Notifier,
 };
+use crate::config::{ImageSize, SingleDelivery};
 use crate::db::entities::{chats, subscriptions};
 use crate::db::repo::Repo;
 use crate::db::types::{
@@ -12,7 +13,7 @@ use crate::utils::{caption, sensitive};
 use anyhow::{Context, Result};
 use pixiv_client::Illust;
 use teloxide::prelude::*;
-use tracing::info;
+use tracing::{info, warn};
 
 pub const INTER_SUBSCRIPTION_DELAY_MS: u64 = 2000;
 
@@ -164,15 +165,122 @@ pub async fn get_chat_if_should_notify(
     }
 }
 
+pub(crate) fn pixiv_single_filename_base(illust: &Illust) -> String {
+    let sanitized = crate::bot::sanitize_filename(&illust.title);
+    let trimmed: String = sanitized.trim().chars().take(60).collect();
+    if trimmed.is_empty() {
+        format!("pixiv_{}", illust.id)
+    } else {
+        format!("{trimmed}_{}", illust.id)
+    }
+}
+
+fn image_ext_from_url<'a>(url: &'a str, fallback: &'a str) -> &'a str {
+    url.rsplit('/')
+        .next()
+        .and_then(|seg| seg.split('?').next())
+        .and_then(|seg| seg.rsplit_once('.').map(|(_, ext)| ext))
+        .filter(|ext| {
+            !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or(fallback)
+}
+
+/// Deliver a single static image according to `single_modes` (`photo`, `file`, or both in order).
+///
+/// Returns the Telegram message ID of the first mode that succeeded, or `None` if all failed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_single_static_image(
+    notifier: &Notifier,
+    chat_id: ChatId,
+    photo_urls: &[&str],
+    file_urls: &[&str],
+    filename_base: &str,
+    caption: &str,
+    has_spoiler: bool,
+    download_config: &DownloadButtonConfig,
+    single_modes: &[SingleDelivery],
+) -> Option<i32> {
+    let mut first_message_id: Option<i32> = None;
+
+    for &mode in single_modes {
+        let mode_caption = first_message_id.is_none().then_some(caption);
+        let silent = first_message_id.is_some();
+
+        match mode {
+            SingleDelivery::Photo => {
+                let mut sent_msg_id = None;
+                for &url in photo_urls {
+                    let result = notifier
+                        .notify_with_images(
+                            chat_id,
+                            &[url.to_owned()],
+                            mode_caption,
+                            has_spoiler,
+                            download_config,
+                            None,
+                        )
+                        .await;
+                    if result.is_complete_success() {
+                        sent_msg_id = result.first_message_id;
+                        break;
+                    }
+                }
+                if let Some(msg_id) = sent_msg_id {
+                    if first_message_id.is_none() {
+                        first_message_id = Some(msg_id);
+                    }
+                } else {
+                    warn!(
+                        "Photo delivery failed for '{}' in chat {}",
+                        filename_base, chat_id
+                    );
+                }
+            }
+            SingleDelivery::File => {
+                let mut sent_msg_id = None;
+                for &url in file_urls {
+                    let ext = image_ext_from_url(url, "jpg");
+                    let filename = format!("{filename_base}.{ext}");
+                    match notifier
+                        .notify_with_document_url(chat_id, url, &filename, mode_caption, silent)
+                        .await
+                    {
+                        Ok(msg_id) => {
+                            sent_msg_id = Some(msg_id);
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Document delivery failed for '{}' ({}) in chat {}: {:#}",
+                                filename_base, url, chat_id, e
+                            );
+                        }
+                    }
+                }
+                if let Some(msg_id) = sent_msg_id {
+                    if first_message_id.is_none() {
+                        first_message_id = Some(msg_id);
+                    }
+                }
+            }
+        }
+    }
+
+    first_message_id
+}
+
 /// Send a work with per-chat deduplication and batch checkpoints.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_illust_push(
     repo: &Repo,
     notifier: &Notifier,
     pixiv: &PixivClient,
     chat: &chats::Model,
     illust: &Illust,
-    subscription_id: i32,
-    image_size: pixiv_client::ImageSize,
+    subscription: &subscriptions::Model,
+    default_image_size: ImageSize,
+    default_single: &[SingleDelivery],
 ) -> Result<PushResult> {
     let _guard = repo.lock_pixiv_push(chat.id).await;
     let progress = repo.begin_pixiv_push(chat.id, illust).await?;
@@ -207,7 +315,7 @@ pub async fn process_illust_push(
             published_at,
             &[],
             true,
-            Some((subscription_id, message_id)),
+            Some((subscription.id, message_id)),
         )
         .await?;
         return Ok(PushResult::Success {
@@ -216,12 +324,64 @@ pub async fn process_illust_push(
     }
 
     let chat_id = ChatId(chat.id);
-    let all_urls = illust.get_all_image_urls_with_size(image_size);
+    let effective_image_size = subscription
+        .delivery
+        .effective_image_size(default_image_size)
+        .to_pixiv_image_size();
+    let all_urls = illust.get_all_image_urls_with_size(effective_image_size);
     let total_pages = all_urls.len();
     anyhow::ensure!(total_pages > 0, "Illustration has no pages");
 
     let has_spoiler = sensitive::should_blur(chat, illust);
     let download_config = DownloadButtonConfig::for_pixiv_chat(illust.id, chat);
+
+    if total_pages == 1 {
+        if sent_pages.contains(&0) {
+            repo.save_pixiv_push_progress(chat.id, illust.id, published_at, &[], true, None)
+                .await?;
+            return Ok(PushResult::Success {
+                illust_id: illust.id,
+            });
+        }
+        let original_url = illust
+            .get_all_image_urls()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| all_urls[0].clone());
+        let caption_text = caption::build_illust_caption(illust);
+        let filename_base = pixiv_single_filename_base(illust);
+        let single_modes = subscription.delivery.effective_single(default_single);
+        let Some(message_id) = deliver_single_static_image(
+            notifier,
+            chat_id,
+            &[all_urls[0].as_str()],
+            &[original_url.as_str()],
+            &filename_base,
+            &caption_text,
+            has_spoiler,
+            &download_config,
+            single_modes,
+        )
+        .await
+        else {
+            return Ok(PushResult::Failure {
+                illust_id: illust.id,
+            });
+        };
+        repo.save_pixiv_push_progress(
+            chat.id,
+            illust.id,
+            published_at,
+            &[0],
+            true,
+            Some((subscription.id, message_id)),
+        )
+        .await?;
+        return Ok(PushResult::Success {
+            illust_id: illust.id,
+        });
+    }
+
     // Send one original page group at a time and commit its acknowledgement
     // before starting another. Keep the chat lock for the entire work.
     for batch_start in (0..total_pages).step_by(caption::MAX_PER_GROUP) {
@@ -272,7 +432,7 @@ pub async fn process_illust_push(
                 published_at,
                 &sent_pages,
                 done,
-                Some((subscription_id, message_id)),
+                Some((subscription.id, message_id)),
             )
             .await?;
             if done {

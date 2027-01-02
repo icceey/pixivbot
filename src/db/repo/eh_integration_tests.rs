@@ -410,6 +410,8 @@ async fn estatus_joins_active_job_state_and_preserves_unbound_terminal_history()
 
 #[tokio::test]
 async fn eh_subscription_upsert_updates_filters_without_replacing_subscription() {
+    use crate::db::types::{DeliveryPreference, SubscriptionFilter};
+
     let repo = tests_helpers::setup_test_db().await.unwrap();
     repo.upsert_chat(-100, "private".into(), None, true, Default::default())
         .await
@@ -419,7 +421,13 @@ async fn eh_subscription_upsert_updates_filters_without_replacing_subscription()
         .await
         .unwrap();
     let initial = repo
-        .upsert_eh_subscription(-100, task.id, TagFilter::default(), None)
+        .upsert_subscription(
+            -100,
+            task.id,
+            TagFilter::default(),
+            None,
+            DeliveryPreference::default(),
+        )
         .await
         .unwrap();
     let progress = Some(SubscriptionState::EhTag(EhTagState {
@@ -435,41 +443,58 @@ async fn eh_subscription_upsert_updates_filters_without_replacing_subscription()
     repo.db()
         .execute(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "UPDATE subscriptions SET eh_filter = ? WHERE id = ?",
-            [r#"{"min_rating":4}"#.into(), initial.id.into()],
+            "UPDATE subscriptions SET filter_config = ?, delivery = ? WHERE id = ?",
+            [
+                r#"{"type":"ehentai","filter":{"min_rating":4}}"#.into(),
+                r#"{"add_telegraph":true}"#.into(),
+                initial.id.into(),
+            ],
         ))
         .await
         .unwrap();
-    let legacy = subscriptions::Entity::find()
+    let loaded = subscriptions::Entity::find()
         .filter(subscriptions::Column::Id.eq(initial.id))
         .one(repo.db())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        legacy.eh_filter,
-        Some(EhFilter {
+        loaded.eh_filter(),
+        Some(&EhFilter {
             min_rating: Some(4.0),
             ..Default::default()
         })
     );
+    assert!(loaded.delivery.add_telegraph);
 
-    for filter in [
-        Some(EhFilter {
-            min_rating: Some(4.5),
-            min_rating_strict: true,
-            min_pages: Some(20),
-            telegraph: true,
-            ..Default::default()
-        }),
-        None,
+    for (filter, delivery) in [
+        (
+            Some(EhFilter {
+                min_rating: Some(4.5),
+                min_rating_strict: true,
+                min_pages: Some(20),
+                ..Default::default()
+            }),
+            DeliveryPreference {
+                add_telegraph: true,
+                ..Default::default()
+            },
+        ),
+        (None, DeliveryPreference::default()),
     ] {
         let sub = repo
-            .upsert_eh_subscription(-100, task.id, TagFilter::default(), filter.clone())
+            .upsert_subscription(
+                -100,
+                task.id,
+                TagFilter::default(),
+                filter.clone().map(SubscriptionFilter::Ehentai),
+                delivery.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(sub.id, initial.id);
-        assert_eq!(sub.eh_filter, filter);
+        assert_eq!(sub.eh_filter(), filter.as_ref());
+        assert_eq!(sub.delivery, delivery);
         assert_eq!(sub.latest_data, progress);
     }
 }

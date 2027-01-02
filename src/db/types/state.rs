@@ -8,7 +8,6 @@ pub enum SubscriptionState {
     Author(AuthorState),
     Ranking(RankingState),
     BooruTag(BooruTagState),
-    BooruPool(BooruPoolState),
     BooruRanking(BooruRankingState),
     EhTag(EhTagState),
 }
@@ -163,18 +162,6 @@ impl BooruTagState {
                 .retain(|entry| entry.id > self.latest_post_id);
         }
     }
-}
-
-/// State for booru pool subscriptions.
-///
-/// Tracks which posts in the pool have been sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BooruPoolState {
-    /// Set of post IDs that have already been pushed
-    pub pushed_post_ids: Vec<u64>,
-    /// Retry count for failed pushes
-    #[serde(default)]
-    pub retry_count: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

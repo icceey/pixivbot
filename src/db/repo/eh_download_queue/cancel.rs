@@ -76,19 +76,15 @@ impl Repo {
         .await
     }
 
-    /// Delete an EH subscription and cancel/prune its deliveries while holding
-    /// that subscription's chat lock.
+    /// Delete an EH subscription scoped to `chat_id` and cancel/prune its deliveries
+    /// while holding that chat's lock. Returns `Ok(false)` when no matching subscription
+    /// exists in `chat_id`.
     pub async fn delete_eh_subscription_and_cancel_queue(
         &self,
+        chat_id: i64,
         subscription_id: i32,
         send_archive: bool,
-    ) -> Result<()> {
-        let subscription = subscriptions::Entity::find_by_id(subscription_id)
-            .one(&self.db)
-            .await
-            .context("Failed to load EH subscription before cancellation")?
-            .context("EH subscription disappeared before cancellation")?;
-        let chat_id = subscription.chat_id;
+    ) -> Result<bool> {
         let _guard = EH_CHAT_LOCKS.lock_chat(chat_id).await;
         retry_on_sqlite_lock(|| async {
             let txn = self
@@ -96,15 +92,16 @@ impl Repo {
                 .begin()
                 .await
                 .context("Failed to begin EH subscription deletion transaction")?;
-            let result: Result<()> = async {
-                let deleted = subscriptions::Entity::delete_by_id(subscription_id)
+            let result: Result<bool> = async {
+                let deleted = subscriptions::Entity::delete_many()
+                    .filter(subscriptions::Column::Id.eq(subscription_id))
+                    .filter(subscriptions::Column::ChatId.eq(chat_id))
                     .exec(&txn)
                     .await
                     .context("Failed to delete EH subscription")?;
-                anyhow::ensure!(
-                    deleted.rows_affected == 1,
-                    "EH subscription disappeared during cancellation"
-                );
+                if deleted.rows_affected == 0 {
+                    return Ok(false);
+                }
                 self.cancel_eh_subscription_queue_entries_in_txn(
                     &txn,
                     subscription_id,
@@ -112,14 +109,15 @@ impl Repo {
                     send_archive,
                 )
                 .await?;
-                Ok(())
+                Ok(true)
             }
             .await;
             match result {
-                Ok(()) => txn
+                Ok(deleted) => txn
                     .commit()
                     .await
-                    .context("Failed to commit EH subscription deletion transaction"),
+                    .context("Failed to commit EH subscription deletion transaction")
+                    .map(|()| deleted),
                 Err(error) => {
                     txn.rollback()
                         .await

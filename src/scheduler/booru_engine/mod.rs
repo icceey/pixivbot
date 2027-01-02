@@ -11,8 +11,9 @@ use crate::db::types::{
     PopularScale, QueuedBooruPost, SubscriptionState, TaskType,
 };
 use crate::scheduler::helpers::{
-    booru_ranking_subscription_state, booru_tag_subscription_state, get_chat_if_should_notify,
-    save_first_message_record, wait_for_shutdown, INTER_SUBSCRIPTION_DELAY_MS,
+    booru_ranking_subscription_state, booru_tag_subscription_state, deliver_single_static_image,
+    get_chat_if_should_notify, save_first_message_record, wait_for_shutdown,
+    INTER_SUBSCRIPTION_DELAY_MS,
 };
 use crate::utils::{caption, duration::parse_duration_key, sensitive};
 use anyhow::{Context, Result};
@@ -102,6 +103,22 @@ fn queued_booru_post_image_urls(post: &QueuedBooruPost) -> Vec<&str> {
         post.sample_url.as_deref(),
         post.jpeg_url.as_deref(),
         post.file_url.as_deref(),
+    ])
+}
+
+fn booru_post_file_urls(post: &booru_client::BooruPost) -> Vec<&str> {
+    dedupe_urls([
+        post.file_url.as_deref(),
+        post.jpeg_url.as_deref(),
+        post.sample_url.as_deref(),
+    ])
+}
+
+fn queued_booru_post_file_urls(post: &QueuedBooruPost) -> Vec<&str> {
+    dedupe_urls([
+        post.file_url.as_deref(),
+        post.jpeg_url.as_deref(),
+        post.sample_url.as_deref(),
     ])
 }
 
@@ -254,7 +271,7 @@ impl BooruEngine {
                     return false;
                 }
 
-                if let Some(ref bf) = subscription.booru_filter {
+                if let Some(bf) = subscription.booru_filter() {
                     if !bf.matches_for_engine(post.score, post.fav_count, &post.rating, engine_type)
                     {
                         return false;

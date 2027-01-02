@@ -1,7 +1,10 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::db::types::{BooruFilter, EhFilter, SubscriptionState, TagFilter};
+use crate::db::types::{
+    BooruFilter, DeliveryPreference, EhFilter, PixivTagFilter, SubscriptionFilter,
+    SubscriptionState, TagFilter,
+};
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "subscriptions")]
@@ -13,11 +16,34 @@ pub struct Model {
     #[serde(default)]
     pub filter_tags: TagFilter,
     #[serde(default)]
-    pub booru_filter: Option<BooruFilter>,
+    pub filter_config: Option<SubscriptionFilter>,
     #[serde(default)]
-    pub eh_filter: Option<EhFilter>,
+    pub delivery: DeliveryPreference,
     pub latest_data: Option<SubscriptionState>,
     pub created_at: DateTime,
+}
+
+impl Model {
+    pub fn pixiv_tag_filter(&self) -> Option<&PixivTagFilter> {
+        match &self.filter_config {
+            Some(SubscriptionFilter::PixivTag(filter)) => Some(filter),
+            _ => None,
+        }
+    }
+
+    pub fn booru_filter(&self) -> Option<&BooruFilter> {
+        match &self.filter_config {
+            Some(SubscriptionFilter::Booru(filter)) => Some(filter),
+            _ => None,
+        }
+    }
+
+    pub fn eh_filter(&self) -> Option<&EhFilter> {
+        match &self.filter_config {
+            Some(SubscriptionFilter::Ehentai(filter)) => Some(filter),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -1,4 +1,5 @@
 use crate::bot::notifier::Notifier;
+use crate::config::{ImageSize, SingleDelivery};
 use crate::db::repo::Repo;
 use crate::db::types::{AuthorState, PendingIllust, SubscriptionState, TaskType};
 use crate::pixiv::client::PixivClient;
@@ -24,7 +25,8 @@ pub struct AuthorEngineConfig {
     pub min_task_interval_sec: u64,
     pub max_task_interval_sec: u64,
     pub max_retry_count: i32,
-    pub image_size: pixiv_client::ImageSize,
+    pub image_size: ImageSize,
+    pub default_single: Vec<SingleDelivery>,
 }
 
 pub struct AuthorEngine {
@@ -35,7 +37,8 @@ pub struct AuthorEngine {
     min_task_interval_sec: u64,
     max_task_interval_sec: u64,
     max_retry_count: i32,
-    image_size: pixiv_client::ImageSize,
+    image_size: ImageSize,
+    default_single: Vec<SingleDelivery>,
 }
 
 impl AuthorEngine {
@@ -50,6 +53,7 @@ impl AuthorEngine {
             // Clamp to u8 range since PendingIllust::retry_count is u8.
             max_retry_count: config.max_retry_count.min(i32::from(u8::MAX)),
             image_size: config.image_size,
+            default_single: config.default_single,
         }
     }
 
@@ -355,8 +359,9 @@ impl AuthorEngine {
             &self.pixiv_client,
             &ctx.chat,
             illust,
-            ctx.subscription.id,
+            ctx.subscription,
             self.image_size,
+            &self.default_single,
         )
         .await?;
 
@@ -421,8 +426,9 @@ impl AuthorEngine {
             &self.pixiv_client,
             &ctx.chat,
             illust,
-            ctx.subscription.id,
+            ctx.subscription,
             self.image_size,
+            &self.default_single,
         )
         .await?;
 

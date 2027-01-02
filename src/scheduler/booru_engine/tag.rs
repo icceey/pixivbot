@@ -6,7 +6,7 @@ impl BooruEngine {
         subscription: &crate::db::entities::subscriptions::Model,
         engine_type: booru_client::BooruEngineType,
     ) -> bool {
-        subscription.booru_filter.as_ref().is_some_and(|f| {
+        subscription.booru_filter().is_some_and(|f| {
             f.score_min.is_some() || (f.fav_count_min.is_some() && engine_type.supports_fav_count())
         })
     }
@@ -63,10 +63,8 @@ impl BooruEngine {
                         - chrono::Duration::hours(self.booru_config.grace_window_hours as i64)
                 });
 
-            let booru_filters: Vec<Option<&BooruFilter>> = active_subs
-                .iter()
-                .map(|sub| sub.booru_filter.as_ref())
-                .collect();
+            let booru_filters: Vec<Option<&BooruFilter>> =
+                active_subs.iter().map(|sub| sub.booru_filter()).collect();
             let aggregate = BooruFilter::aggregate(&booru_filters);
             let api_tags = aggregate.to_api_tags(site_ctx.config.engine_type);
 
@@ -358,7 +356,7 @@ impl BooruEngine {
             let send_ok = self
                 .push_single_post(
                     chat_id,
-                    subscription.id,
+                    subscription,
                     post,
                     chat,
                     site_name,
@@ -443,9 +441,7 @@ impl BooruEngine {
         }
 
         let first = &next_state.pending_queue[0];
-        let image_urls = queued_booru_post_image_urls(first);
-
-        if image_urls.is_empty() {
+        if queued_booru_post_image_urls(first).is_empty() {
             warn!(
                 "No image URL for queued booru post {} (sub {} chat {}), removing from queue",
                 first.id, subscription.id, chat_id
@@ -454,46 +450,18 @@ impl BooruEngine {
             return Ok(Some(next_state));
         }
 
-        let caption_text = caption::build_booru_caption(
-            &Self::queued_to_booru_post(first),
-            site_name,
-            base_url,
-            engine_type,
-        );
-
-        let queued_rating = booru_client::BooruRating::from_short_str(&first.rating);
-        let has_spoiler = sensitive::should_blur_booru(chat, &first.tags, queued_rating);
-
-        let mut successful_send = None;
-        for url in image_urls {
-            let image_url = url.to_owned();
-            let send_result = self
-                .notifier
-                .notify_with_images(
-                    chat_id,
-                    &[image_url],
-                    Some(&caption_text),
-                    has_spoiler,
-                    &DownloadButtonConfig::for_booru_chat(site_name, first.id, chat),
-                    None,
-                )
-                .await;
-            if send_result.is_complete_success() {
-                successful_send = Some(send_result);
-                break;
-            }
-        }
-
-        if let Some(send_result) = successful_send {
-            save_first_message_record(
-                &self.repo,
+        if self
+            .push_queued_post(
                 chat_id,
-                subscription.id,
-                send_result.first_message_id,
-                None,
+                subscription,
+                first,
+                chat,
+                site_name,
+                base_url,
+                engine_type,
             )
-            .await;
-
+            .await
+        {
             finish_front(&mut next_state);
             return Ok(Some(next_state));
         }

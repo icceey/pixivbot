@@ -1,7 +1,10 @@
 use super::*;
 use crate::cache::FileCacheManager;
-use crate::config::PixivConfig;
-use crate::db::types::{AuthorState, PendingIllust, SubscriptionState, TagFilter};
+use crate::config::{ImageSize, PixivConfig, SingleDelivery};
+use crate::db::types::{
+    AuthorState, DeliveryPreference, PendingIllust, PixivTagFilter, SubscriptionFilter,
+    SubscriptionState, TagFilter,
+};
 use crate::pixiv::downloader::Downloader;
 use migration::MigratorTrait;
 use sea_orm::{ConnectionTrait, Database};
@@ -48,23 +51,20 @@ async fn subscribe(repo: &Repo) -> (tasks::Model, subscriptions::Model, chats::M
         .get_or_create_task(TaskType::PixivTag, "test".to_string(), None)
         .await
         .unwrap();
-    repo.upsert_pixiv_tag_subscription(
-        42,
-        task.id,
-        TagFilter::default(),
-        &TagSettings {
-            min_views: None,
-            min_bookmarks: Some(300),
-            min_bookmark_rate: None,
-            max_pages: None,
-        },
-    )
-    .await
-    .unwrap();
     let sub = repo
-        .get_subscription_by_chat_task(42, task.id)
+        .upsert_subscription(
+            42,
+            task.id,
+            TagFilter::default(),
+            Some(SubscriptionFilter::PixivTag(PixivTagFilter {
+                min_views: None,
+                min_bookmarks: Some(300),
+                min_bookmark_rate: None,
+                max_pages: None,
+            })),
+            DeliveryPreference::default(),
+        )
         .await
-        .unwrap()
         .unwrap();
     (task, sub, chat)
 }
@@ -175,20 +175,25 @@ async fn filtered_deliveries_can_qualify_again_after_candidate_refresh() {
         .unwrap()
         .pop()
         .unwrap();
-    repo.upsert_pixiv_tag_subscription(
-        chat.id,
-        task.id,
-        TagFilter::default(),
-        &TagSettings {
-            min_views: Some(3000),
-            min_bookmarks: None,
-            min_bookmark_rate: Some(0.15),
-            max_pages: None,
-        },
-    )
-    .await
-    .unwrap();
-    engine.send_delivery(&sub, &chat, delivery).await.unwrap();
+    let updated_sub = repo
+        .upsert_subscription(
+            chat.id,
+            task.id,
+            TagFilter::default(),
+            Some(SubscriptionFilter::PixivTag(PixivTagFilter {
+                min_views: Some(3000),
+                min_bookmarks: None,
+                min_bookmark_rate: Some(0.15),
+                max_pages: None,
+            })),
+            DeliveryPreference::default(),
+        )
+        .await
+        .unwrap();
+    engine
+        .send_delivery(&updated_sub, &chat, delivery)
+        .await
+        .unwrap();
     assert!(repo
         .pixiv_tag_deliveries_due(sub.id, now.timestamp())
         .await
@@ -544,37 +549,47 @@ async fn existing_author_history_preserves_partial_work_and_excludes_rankings() 
         .get_or_create_task(TaskType::Author, "1".to_string(), None)
         .await
         .unwrap();
-    let author_sub = repo
-        .upsert_subscription(42, author_task.id, TagFilter::default())
-        .await
-        .unwrap();
-    repo.db()
-        .execute(sea_orm::Statement::from_sql_and_values(
+    let author_sub_id: i32 = repo
+        .db()
+        .query_one(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Sqlite,
-            "UPDATE subscriptions SET latest_data = ? WHERE id = ?",
+            "INSERT INTO subscriptions (chat_id, task_id, filter_tags, latest_data) \
+             VALUES (?, ?, '{}', ?) RETURNING id",
             [
+                42_i64.into(),
+                author_task.id.into(),
                 r#"{"type":"Author","state":{"latest_illust_id":9,"pending_illust":{"illust_id":10,"sent_pages":[0],"total_pages":2,"retry_count":1}}}"#
                     .into(),
-                author_sub.id.into(),
             ],
         ))
         .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
         .unwrap();
-    repo.save_message(42, 200, author_sub.id, Some(10))
+    repo.save_message(42, 200, author_sub_id, Some(10))
         .await
         .unwrap();
-    repo.save_message(42, 201, author_sub.id, Some(9))
+    repo.save_message(42, 201, author_sub_id, Some(9))
         .await
         .unwrap();
     let ranking_task = repo
         .get_or_create_task(TaskType::Ranking, "day".to_string(), None)
         .await
         .unwrap();
-    let ranking_sub = repo
-        .upsert_subscription(42, ranking_task.id, TagFilter::default())
+    let ranking_sub_id: i32 = repo
+        .db()
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "INSERT INTO subscriptions (chat_id, task_id, filter_tags) VALUES (?, ?, '{}') RETURNING id",
+            [42_i64.into(), ranking_task.id.into()],
+        ))
         .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
         .unwrap();
-    repo.save_message(42, 202, ranking_sub.id, Some(20))
+    repo.save_message(42, 202, ranking_sub_id, Some(20))
         .await
         .unwrap();
 
@@ -646,7 +661,13 @@ async fn expired_history_waits_for_pending_deliveries_and_author_checkpoints() {
         .await
         .unwrap();
     let other_sub = repo
-        .upsert_subscription(chat.id, other_task.id, TagFilter::default())
+        .upsert_subscription(
+            chat.id,
+            other_task.id,
+            TagFilter::default(),
+            None,
+            DeliveryPreference::default(),
+        )
         .await
         .unwrap();
     let author = repo
@@ -654,7 +675,13 @@ async fn expired_history_waits_for_pending_deliveries_and_author_checkpoints() {
         .await
         .unwrap();
     let author_sub = repo
-        .upsert_subscription(chat.id, author.id, TagFilter::default())
+        .upsert_subscription(
+            chat.id,
+            author.id,
+            TagFilter::default(),
+            None,
+            DeliveryPreference::default(),
+        )
         .await
         .unwrap();
     let now = Utc::now().timestamp();
@@ -747,8 +774,9 @@ async fn expired_history_waits_for_pending_deliveries_and_author_checkpoints() {
             &pixiv,
             &chat,
             &illust,
-            author_sub.id,
+            &author_sub,
             ImageSize::Large,
+            &[SingleDelivery::Photo],
         )
         .await
         .unwrap(),
@@ -794,7 +822,9 @@ async fn expired_history_waits_for_pending_deliveries_and_author_checkpoints() {
             .sent_pages,
         vec![0]
     );
-    repo.delete_subscription(other_sub.id).await.unwrap();
+    repo.delete_subscription(chat.id, other_sub.id)
+        .await
+        .unwrap();
     repo.prune_pixiv_push_history(now - 7 * 86400)
         .await
         .unwrap();
@@ -859,7 +889,13 @@ async fn concurrent_author_and_tag_pushes_send_once() {
         .await
         .unwrap();
     let author_sub = repo
-        .upsert_subscription(chat.id, author.id, TagFilter::default())
+        .upsert_subscription(
+            chat.id,
+            author.id,
+            TagFilter::default(),
+            None,
+            DeliveryPreference::default(),
+        )
         .await
         .unwrap();
     let illust = illustration(10, &server.uri(), 1);
@@ -872,8 +908,9 @@ async fn concurrent_author_and_tag_pushes_send_once() {
         &pixiv,
         &chat,
         &illust,
-        author_sub.id,
+        &author_sub,
         ImageSize::Large,
+        &[SingleDelivery::Photo],
     );
     let tag_send = process_illust_push(
         &repo,
@@ -881,8 +918,9 @@ async fn concurrent_author_and_tag_pushes_send_once() {
         &pixiv,
         &chat,
         &illust,
-        sub.id,
+        &sub,
         ImageSize::Large,
+        &[SingleDelivery::Photo],
     );
     tokio::pin!(author_send, tag_send);
     std::future::poll_fn(|cx| {

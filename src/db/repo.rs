@@ -99,7 +99,13 @@ mod tests {
             .unwrap();
 
         let sub = repo
-            .upsert_subscription(old_chat_id, task.id, crate::db::types::TagFilter::default())
+            .upsert_subscription(
+                old_chat_id,
+                task.id,
+                crate::db::types::TagFilter::default(),
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 

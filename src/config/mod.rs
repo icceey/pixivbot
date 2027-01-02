@@ -12,7 +12,7 @@ use booru_client::{BooruEngineType, BypassConfig};
 use delivery::deserialize_non_empty_delivery;
 use eh_client::EhCookies;
 use media_publish::ImageUploadConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -170,7 +170,7 @@ fn default_export_max_retry_count() -> u8 {
 }
 
 /// Preview image size option for Pixiv photo/album delivery.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageSize {
     Original,
@@ -189,6 +189,15 @@ impl ImageSize {
             ImageSize::Large => pixiv_client::ImageSize::Large,
             ImageSize::Medium => pixiv_client::ImageSize::Medium,
             ImageSize::SquareMedium => pixiv_client::ImageSize::SquareMedium,
+        }
+    }
+
+    pub const fn as_short_str(self) -> &'static str {
+        match self {
+            ImageSize::Original => "orig",
+            ImageSize::Large => "large",
+            ImageSize::Medium => "med",
+            ImageSize::SquareMedium => "sq",
         }
     }
 }
@@ -219,8 +228,6 @@ pub struct PixivConfig {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub image_size: ImageSize,
-    // Enforces v1.0 config deserialization/validation; consumed by unified delivery wiring in Wave 2.
-    #[allow(dead_code)]
     #[serde(
         default = "default_pixiv_single",
         deserialize_with = "deserialize_non_empty_delivery"
@@ -332,8 +339,6 @@ fn default_pixiv_tag_scan_max_interval_minutes() -> u16 {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct BooruConfig {
-    // Enforces v1.0 config deserialization/validation; consumed by unified delivery wiring in Wave 2.
-    #[allow(dead_code)]
     #[serde(
         default = "default_booru_single",
         deserialize_with = "deserialize_non_empty_delivery"
@@ -479,7 +484,7 @@ pub struct EhentaiConfig {
     )]
     pub download_resolution: String,
     /// Default delivery modes for single-page galleries (default: `["photo"]`).
-    // Enforces v1.0 config deserialization/validation; consumed by unified delivery wiring in Wave 2.
+    // Enforces v1.0 config deserialization/validation; consumed by EH single-page delivery in Milestone 2.
     #[allow(dead_code)]
     #[serde(
         default = "default_eh_single",

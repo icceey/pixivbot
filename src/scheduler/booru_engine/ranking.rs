@@ -25,10 +25,8 @@ impl BooruEngine {
         let posts = match &mode {
             BooruRankingMode::Orderby(kind) => {
                 let order_tag = Self::orderby_tag_for(site_ctx.config.engine_type, *kind);
-                let api_filter_tags: Vec<Option<&BooruFilter>> = subscriptions
-                    .iter()
-                    .map(|s| s.booru_filter.as_ref())
-                    .collect();
+                let api_filter_tags: Vec<Option<&BooruFilter>> =
+                    subscriptions.iter().map(|s| s.booru_filter()).collect();
                 let aggregate = BooruFilter::aggregate(&api_filter_tags);
 
                 let mut parts = Vec::new();
@@ -56,7 +54,7 @@ impl BooruEngine {
                 let aggregate_filter = BooruFilter::aggregate(
                     &subscriptions
                         .iter()
-                        .map(|s| s.booru_filter.as_ref())
+                        .map(|s| s.booru_filter())
                         .collect::<Vec<_>>(),
                 );
                 let mut query = key.tags.clone();
@@ -121,7 +119,7 @@ impl BooruEngine {
                 let sent = self
                     .push_single_post(
                         ChatId(sub.chat_id),
-                        sub.id,
+                        sub,
                         post,
                         &chat,
                         &key.site,

@@ -64,6 +64,11 @@ async fn main() -> Result<()> {
 
     let db = db::establish_connection(&config.database.url).await?;
     info!("Database connection established");
+    if let Some(backup_path) =
+        db::backup::backup_sqlite_before_v1_migration(&config.database.url, &db).await?
+    {
+        info!("✅ Pre-v1 SQLite backup saved to {}", backup_path.display());
+    }
     migration::Migrator::up(&db, None).await?;
     info!("✅ Database migrations completed");
 
@@ -511,7 +516,6 @@ fn spawn_pixiv_and_booru_engines(
 
     if let Some(pixiv_client) = pixiv_client {
         let pixiv_config = &config.pixiv;
-        let image_size = pixiv_config.image_size.to_pixiv_image_size();
 
         let author_engine = scheduler::AuthorEngine::new(scheduler::AuthorEngineConfig {
             repo: Arc::clone(repo),
@@ -521,14 +525,16 @@ fn spawn_pixiv_and_booru_engines(
             min_task_interval_sec: pixiv_config.min_interval_sec,
             max_task_interval_sec: pixiv_config.max_interval_sec,
             max_retry_count: scheduler_config.max_retry_count,
-            image_size,
+            image_size: pixiv_config.image_size,
+            default_single: pixiv_config.default_single.clone(),
         });
         let ranking_engine = scheduler::RankingEngine::new(
             Arc::clone(repo),
             pixiv_client.clone(),
             notifier.clone(),
             pixiv_config.ranking_execution_time.clone(),
-            image_size,
+            pixiv_config.image_size,
+            pixiv_config.default_single.clone(),
         );
         let pixiv_tag_engine = scheduler::PixivTagEngine::new(
             Arc::clone(repo),

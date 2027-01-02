@@ -154,7 +154,6 @@ mod tests {
                 EhFilter {
                     min_rating: Some(4.0),
                     min_pages: Some(20),
-                    telegraph: true,
                     ..Default::default()
                 },
                 "eh:parody:touhou|c=3|f=r4p20",

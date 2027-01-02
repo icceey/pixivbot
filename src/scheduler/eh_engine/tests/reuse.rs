@@ -155,11 +155,12 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
         .get_or_create_task(TaskType::Ehentai, "eh:artist:cache-reuse".to_string(), None)
         .await
         .unwrap();
-    repo.upsert_eh_subscription(
+    repo.upsert_subscription(
         -200,
         b_task.id,
         crate::db::types::TagFilter::default(),
         None,
+        crate::db::types::DeliveryPreference::default(),
     )
     .await
     .unwrap();
@@ -550,11 +551,12 @@ async fn configured_archive_delivery_then_later_telegraph_subscription() {
         )
         .await
         .unwrap();
-    repo.upsert_eh_subscription(
+    repo.upsert_subscription(
         -100,
         later_task.id,
         crate::db::types::TagFilter::default(),
         None,
+        crate::db::types::DeliveryPreference::default(),
     )
     .await
     .unwrap();
@@ -695,23 +697,25 @@ async fn overlapping_subscriptions_deliver_gallery_once() {
         .get_or_create_task(TaskType::Ehentai, "eh:artist:overlap-b".to_string(), None)
         .await
         .unwrap();
-    let telegraph_filter = Some(EhFilter {
-        telegraph: true,
+    let telegraph_delivery = crate::db::types::DeliveryPreference {
+        add_telegraph: true,
         ..Default::default()
-    });
-    repo.upsert_eh_subscription(
+    };
+    repo.upsert_subscription(
         -100,
         task_a.id,
         crate::db::types::TagFilter::default(),
-        telegraph_filter.clone(),
+        None,
+        telegraph_delivery.clone(),
     )
     .await
     .unwrap();
-    repo.upsert_eh_subscription(
+    repo.upsert_subscription(
         -100,
         task_b.id,
         crate::db::types::TagFilter::default(),
-        telegraph_filter,
+        None,
+        telegraph_delivery,
     )
     .await
     .unwrap();

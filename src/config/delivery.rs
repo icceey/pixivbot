@@ -7,6 +7,15 @@ pub enum SingleDelivery {
     File,
 }
 
+impl SingleDelivery {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Photo => "photo",
+            Self::File => "file",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MultiDelivery {
@@ -23,6 +32,15 @@ impl MultiDelivery {
             Self::File => "file",
             Self::Zip => "zip",
             Self::Telegraph => "telegraph",
+        }
+    }
+
+    pub const fn as_short_str(self) -> &'static str {
+        match self {
+            Self::Album => "album",
+            Self::File => "file",
+            Self::Zip => "zip",
+            Self::Telegraph => "tg",
         }
     }
 

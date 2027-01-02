@@ -1,7 +1,8 @@
 use super::BatchResult;
 use crate::bot::notifier::ThrottledBot;
 use crate::bot::BotHandler;
-use crate::db::types::{TagFilter, TaskType};
+use crate::db::entities::tasks;
+use crate::db::types::{BooruTaskKey, DeliveryPreference, EhTaskKey, TagFilter, TaskType};
 use crate::pixiv::model::RankingMode;
 use crate::utils::args;
 use teloxide::prelude::*;
@@ -91,12 +92,14 @@ impl BotHandler {
             };
 
             match self
-                .create_subscription(
+                .create_or_update_subscription(
                     target_chat_id.0,
                     TaskType::Author,
                     author_id_str,
                     Some(&author_name),
                     filter_tags.clone(),
+                    None,
+                    DeliveryPreference::default(),
                 )
                 .await
             {
@@ -137,7 +140,7 @@ impl BotHandler {
         Ok(())
     }
 
-    /// 取消订阅作者
+    /// 取消订阅（支持跨渠道 `#<id>` 批量退订，并兼容裸 Pixiv 作者 ID）
     pub async fn handle_unsub_author(
         &self,
         bot: ThrottledBot,
@@ -165,36 +168,72 @@ impl BotHandler {
         let ids_str = parsed.remaining.trim();
 
         if ids_str.is_empty() {
-            bot.send_message(chat_id, "❌ 用法: `/unsub [ch=<频道ID>] <author_id,...>`")
-                .parse_mode(ParseMode::MarkdownV2)
-                .await?;
+            bot.send_message(
+                chat_id,
+                "❌ 用法: `/unsub [ch=<频道ID>] <#id ...>` 或 `<author_id,...>`",
+            )
+            .parse_mode(ParseMode::MarkdownV2)
+            .await?;
             return Ok(());
         }
 
-        let author_ids: Vec<&str> = ids_str
-            .split(',')
-            .map(|s| s.trim())
+        let tokens: Vec<&str> = ids_str
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
 
         let mut result = BatchResult::new();
 
-        for author_id in author_ids {
-            match self
-                .delete_subscription(target_chat_id.0, TaskType::Author, author_id)
-                .await
-            {
-                Ok(author_name) => {
-                    let display = if let Some(name) = author_name {
-                        format!("*{}* \\(ID: `{}`\\)", markdown::escape(&name), author_id)
-                    } else {
-                        format!("`{}`", author_id)
-                    };
-                    result.add_success(display);
+        for token in tokens {
+            if let Some(raw_id) = token.strip_prefix('#') {
+                let Some(sub_id) = raw_id.parse::<i32>().ok().filter(|id| *id > 0) else {
+                    result.add_failure(format!("`{}` \\(无效订阅 ID\\)", escape_md_code(token)));
+                    continue;
+                };
+                match self
+                    .delete_subscription_by_id(target_chat_id.0, sub_id)
+                    .await
+                {
+                    Ok(Some((sub, task))) => {
+                        result.add_success(format!(
+                            "`#{}` {}",
+                            sub.id,
+                            format_deleted_task_display(&task)
+                        ));
+                    }
+                    Ok(None) => {
+                        result.add_failure(format!("`#{}` \\(未找到订阅\\)", sub_id));
+                    }
+                    Err(e) => {
+                        error!(
+                            "Failed to unsubscribe #{} in chat {}: {:#}",
+                            sub_id, target_chat_id.0, e
+                        );
+                        result.add_failure(format!("`#{}` \\(取消订阅失败\\)", sub_id));
+                    }
                 }
-                Err(e) => {
-                    error!("Failed to unsubscribe from author {}: {:#}", author_id, e);
-                    result.add_failure(format!("`{}` \\(未找到订阅\\)", author_id));
+            } else {
+                match self
+                    .delete_subscription(target_chat_id.0, TaskType::Author, token)
+                    .await
+                {
+                    Ok(author_name) => {
+                        let display = if let Some(name) = author_name {
+                            format!(
+                                "*{}* \\(ID: `{}`\\)",
+                                markdown::escape(&name),
+                                escape_md_code(token)
+                            )
+                        } else {
+                            format!("`{}`", escape_md_code(token))
+                        };
+                        result.add_success(display);
+                    }
+                    Err(e) => {
+                        error!("Failed to unsubscribe from author {}: {:#}", token, e);
+                        result.add_failure(format!("`{}` \\(未找到订阅\\)", escape_md_code(token)));
+                    }
                 }
             }
         }
@@ -259,73 +298,94 @@ impl BotHandler {
         };
 
         let (_msg_record, subscription, task) = message_info;
-        let task = match task {
-            Some(t) => t,
-            None => {
-                warn!(
-                    "Task not found for subscription {} in chat {}",
-                    subscription.id, chat_id
+        if task.is_none() {
+            warn!(
+                "Task not found for subscription {} in chat {}",
+                subscription.id, chat_id
+            );
+            bot.send_message(chat_id, "❌ 该订阅的任务已不存在").await?;
+            return Ok(());
+        }
+
+        let deleted_task = match self
+            .delete_subscription_by_id(chat_id.0, subscription.id)
+            .await
+        {
+            Ok(Some((_, deleted_task))) => deleted_task,
+            Ok(None) => {
+                bot.send_message(chat_id, "❌ 该订阅已不存在").await?;
+                return Ok(());
+            }
+            Err(e) => {
+                error!(
+                    "Failed to delete subscription {} in chat {}: {:#}",
+                    subscription.id, chat_id, e
                 );
-                bot.send_message(chat_id, "❌ 该订阅的任务已不存在").await?;
+                bot.send_message(chat_id, "❌ 取消订阅失败").await?;
                 return Ok(());
             }
         };
 
-        let subscription_id = subscription.id;
-        let task_id = task.id;
-        let task_type = task.r#type;
-        let task_value = task.value.clone();
-
-        if let Err(e) = self.repo.delete_subscription(subscription_id).await {
-            error!("Failed to delete subscription {}: {:#}", subscription_id, e);
-            bot.send_message(chat_id, "❌ 取消订阅失败").await?;
-            return Ok(());
-        }
-
-        self.cleanup_orphaned_task(task_id, task_type, &task_value)
-            .await;
-
-        let display_name = match task_type {
-            TaskType::Author => {
-                if let Some(ref name) = task.author_name {
-                    format!(
-                        "作者 *{}* \\(ID: `{}`\\)",
-                        markdown::escape(name),
-                        task_value
-                    )
-                } else {
-                    format!("作者 `{}`", task_value)
-                }
-            }
-            TaskType::Ranking => match RankingMode::from_str(&task_value) {
-                Some(mode) => mode.display_name().to_string(),
-                None => format!("排行榜 `{}`", markdown::escape(&task_value)),
-            },
-            TaskType::BooruTag => {
-                format!("Booru标签 `{}`", markdown::escape(&task_value))
-            }
-            TaskType::PixivTag => {
-                format!("标签热榜 {}", markdown::escape(&task_value))
-            }
-            TaskType::BooruPool => {
-                format!("Booru Pool `{}`", markdown::escape(&task_value))
-            }
-            TaskType::BooruRanking => {
-                format!("Booru排行 `{}`", markdown::escape(&task_value))
-            }
-            TaskType::Ehentai => {
-                format!(
-                    "{} `{}`",
-                    markdown::escape("E-Hentai"),
-                    markdown::escape(&task_value)
-                )
-            }
-        };
+        let display_name = format_deleted_task_display(&deleted_task);
 
         bot.send_message(chat_id, format!("✅ 成功取消订阅 {}", display_name))
             .parse_mode(ParseMode::MarkdownV2)
             .await?;
 
         Ok(())
+    }
+}
+
+fn escape_md_code(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('`', "\\`")
+}
+
+fn format_deleted_task_display(task: &tasks::Model) -> String {
+    match task.r#type {
+        TaskType::Author => {
+            if let Some(ref name) = task.author_name {
+                format!(
+                    "作者 *{}* \\(ID: `{}`\\)",
+                    markdown::escape(name),
+                    escape_md_code(&task.value)
+                )
+            } else {
+                format!("作者 `{}`", escape_md_code(&task.value))
+            }
+        }
+        TaskType::Ranking => match RankingMode::from_str(&task.value) {
+            Some(mode) => markdown::escape(mode.display_name()),
+            None => format!("排行榜 `{}`", escape_md_code(&task.value)),
+        },
+        TaskType::PixivTag => format!("标签热榜 {}", markdown::escape(&task.value)),
+        TaskType::BooruTag => {
+            let label = BooruTaskKey::parse(&task.value)
+                .map(|key| {
+                    if key.tags.is_empty() {
+                        format!("{} (all)", key.site)
+                    } else {
+                        format!("{}:{}", key.site, key.tags)
+                    }
+                })
+                .unwrap_or_else(|| task.value.clone());
+            format!("Booru标签 `{}`", escape_md_code(&label))
+        }
+        TaskType::BooruRanking => {
+            let label = task
+                .author_name
+                .clone()
+                .unwrap_or_else(|| task.value.clone());
+            format!("Booru排行 `{}`", escape_md_code(&label))
+        }
+        TaskType::Ehentai => {
+            let query = EhTaskKey::parse(&task.value)
+                .map(|key| key.query)
+                .unwrap_or_else(|| task.value.clone());
+            format!(
+                "{} `{}`",
+                markdown::escape("E-Hentai"),
+                escape_md_code(&query)
+            )
+        }
     }
 }

@@ -1,12 +1,15 @@
 use crate::bot::notifier::ThrottledBot;
 use crate::bot::BotHandler;
+use crate::config::MultiDelivery;
 use crate::db::repo::eh_download_queue::{
     EhQueueSnapshot, EhQueueStatusItem, BACKGROUND_STATUS_PENDING, BACKGROUND_STATUS_RUNNING,
     SOURCE_DIRECT, STATUS_CANCELED, STATUS_DONE, STATUS_DOWNLOADED, STATUS_DOWNLOADING,
     STATUS_FAILED, STATUS_PENDING, STATUS_PUBLISHING, STATUS_UPLOADED, STATUS_UPLOADING,
 };
 use crate::db::repo::eh_gallery_jobs::EhGalleryVariant;
-use crate::db::types::{EhFilter, EhTaskKey, TagFilter, TaskType};
+use crate::db::types::{
+    DeliveryPreference, EhFilter, EhTaskKey, SubscriptionFilter, TagFilter, TaskType,
+};
 use crate::utils::args;
 use eh_client::EhCategory;
 use teloxide::prelude::*;
@@ -70,7 +73,7 @@ impl BotHandler {
                      • pages>=N — 最低页数\n\
                      • pages<=N — 最高页数\n\
                      • cat=<类别> — 分类筛选 (逗号分隔)\n\
-                     • telegraph=on — 启用 Telegraph 上传",
+                     • telegraph=on|off — 开启或关闭 Telegraph 上传",
                 )
                 .await;
             return Ok(());
@@ -89,10 +92,10 @@ impl BotHandler {
         let query = parsed_esub.query;
         let filter_args = parsed_esub.filter_args;
         let cat_str = parsed_esub.cat_str;
-        let telegraph_on = parsed_esub.telegraph_on;
+        let telegraph_override = parsed_esub.telegraph;
 
         // Parse filter
-        let mut eh_filter = match parse_eh_filter(&filter_args) {
+        let eh_filter = match parse_eh_filter(&filter_args) {
             Ok(f) => f,
             Err(e) => {
                 let _ = bot
@@ -102,18 +105,52 @@ impl BotHandler {
                 return Ok(());
             }
         };
-        eh_filter.telegraph = telegraph_on;
 
-        // Reject telegraph=on when Telegraph is not configured
-        if telegraph_on && !self.has_telegraph {
-            let _ = bot
-                .send_message(
-                    chat_id,
-                    "❌ Telegraph 未配置，无法启用 telegraph=on。请配置 telegraph.access_token 后重试。",
-                )
-                .await;
-            return Ok(());
-        }
+        // Map telegraph=on|off to DeliveryPreference
+        let delivery = match telegraph_override {
+            Some(true) => {
+                if !self.has_telegraph {
+                    let _ = bot
+                        .send_message(
+                            chat_id,
+                            "❌ Telegraph 未配置，无法启用 telegraph=on。请配置 telegraph.access_token 后重试。",
+                        )
+                        .await;
+                    return Ok(());
+                }
+                DeliveryPreference {
+                    add_telegraph: true,
+                    ..Default::default()
+                }
+            }
+            Some(false) => {
+                if self.eh_config.default_uploads_telegraph() {
+                    let remaining: Vec<MultiDelivery> = self
+                        .eh_config
+                        .default_multi
+                        .iter()
+                        .copied()
+                        .filter(|mode| *mode != MultiDelivery::Telegraph)
+                        .collect();
+                    if remaining.is_empty() {
+                        let _ = bot
+                            .send_message(
+                                chat_id,
+                                "❌ 当前全局多图默认投递仅启用了 Telegraph，无法使用 telegraph=off 关闭。",
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                    DeliveryPreference {
+                        multi: Some(remaining),
+                        ..Default::default()
+                    }
+                } else {
+                    DeliveryPreference::default()
+                }
+            }
+            None => DeliveryPreference::default(),
+        };
 
         // Parse category bitmask
         let cats = match parse_eh_category_bitmask(cat_str.as_deref()) {
@@ -130,16 +167,19 @@ impl BotHandler {
         // Build task key
         let task_key = EhTaskKey::new(&query, cats, &eh_filter);
         let task_value = task_key.to_task_value();
+        let filter_config =
+            (!eh_filter.is_empty()).then_some(SubscriptionFilter::Ehentai(eh_filter.clone()));
 
         // Create subscription
         if let Err(e) = self
-            .create_eh_subscription(
+            .create_or_update_subscription(
                 target_chat_id,
                 TaskType::Ehentai,
                 &task_value,
                 None,
                 TagFilter::default(),
-                eh_filter.clone(),
+                filter_config,
+                delivery.clone(),
             )
             .await
         {
@@ -151,24 +191,31 @@ impl BotHandler {
         }
 
         // Build success message
-        let mut msg = format!(
-            "✅ 已订阅 {}: {}\n",
+        let mut lines = vec![format!(
+            "✅ 已订阅 {}: {}",
             markdown::escape("E-Hentai"),
             markdown::escape(&query)
-        );
+        )];
         if cats > 0 {
-            msg.push_str(&format!(
-                "分类: {}\n",
+            lines.push(format!(
+                "分类: {}",
                 markdown::escape(cat_str.as_deref().unwrap_or_default())
             ));
         }
         let filter_display = eh_filter.format_for_display();
         if !filter_display.is_empty() {
-            msg.push_str(&format!("过滤: {}", markdown::escape(&filter_display)));
+            lines.push(format!("过滤: {}", markdown::escape(&filter_display)));
+        }
+        if !delivery.is_empty() {
+            lines.push(format!(
+                "投递: {}",
+                markdown::escape(&delivery.format_for_display())
+            ));
         }
         if target_chat_id != chat_id.0 {
-            msg.push_str(&format!("\n目标: `{}`", target_chat_id));
+            lines.push(format!("目标: `{}`", target_chat_id));
         }
+        let msg = lines.join("\n");
 
         let _ = bot
             .send_message(chat_id, msg)
@@ -282,13 +329,7 @@ impl BotHandler {
                     task_value, target_chat_id, e
                 );
                 let error_message = e.root_cause().to_string();
-                let user_message = if matches!(
-                    error_message.as_str(),
-                    "未找到"
-                        | "未订阅"
-                        | "EH subscription disappeared before cancellation"
-                        | "EH subscription disappeared during cancellation"
-                ) {
+                let user_message = if matches!(error_message.as_str(), "未找到" | "未订阅") {
                     "❌ 未找到对应的订阅"
                 } else {
                     "❌ 取消订阅失败，请稍后重试"
@@ -680,14 +721,27 @@ struct ParsedEhSubscriptionArgs {
     query: String,
     filter_args: Vec<String>,
     cat_str: Option<String>,
-    telegraph_on: bool,
+    telegraph: Option<bool>,
+}
+
+fn parse_telegraph_flag(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true") || value == "1" {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("false")
+        || value == "0"
+    {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn parse_esub_remaining(remaining: &str) -> Result<ParsedEhSubscriptionArgs, String> {
     let mut query_parts = Vec::new();
     let mut filter_args = Vec::new();
     let mut cat_str: Option<String> = None;
-    let mut telegraph_on = false;
+    let mut telegraph: Option<bool> = None;
 
     for part in remaining.split_whitespace() {
         if let Some(val) = part.strip_prefix("rating>=") {
@@ -710,8 +764,14 @@ fn parse_esub_remaining(remaining: &str) -> Result<ParsedEhSubscriptionArgs, Str
             filter_args.push(format!("pages<={}", n.saturating_sub(1)));
         } else if let Some(val) = part.strip_prefix("cat=") {
             cat_str = Some(val.to_string());
-        } else if part == "telegraph=on" {
-            telegraph_on = true;
+        } else if let Some((key, val)) = part.split_once('=') {
+            if key.eq_ignore_ascii_case("telegraph") {
+                telegraph = Some(parse_telegraph_flag(val).ok_or_else(|| {
+                    format!("无效的 telegraph 参数值: {val}（可用: on/off/true/false/1/0）")
+                })?);
+            } else {
+                query_parts.push(part);
+            }
         } else {
             query_parts.push(part);
         }
@@ -725,7 +785,7 @@ fn parse_esub_remaining(remaining: &str) -> Result<ParsedEhSubscriptionArgs, Str
         query: query_parts.join(" "),
         filter_args,
         cat_str,
-        telegraph_on,
+        telegraph,
     })
 }
 
@@ -754,10 +814,6 @@ fn parse_gallery_ref(s: &str) -> Option<(u64, String)> {
     None
 }
 
-fn is_telegraph_enabled_value(value: &str) -> bool {
-    value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true") || value == "1"
-}
-
 fn parse_edl_args(args: &str) -> (String, bool) {
     let mut telegraph = false;
     let gallery_parts = args
@@ -765,7 +821,7 @@ fn parse_edl_args(args: &str) -> (String, bool) {
         .filter(|part| {
             if let Some((key, value)) = part.split_once('=') {
                 if key.eq_ignore_ascii_case("telegraph") {
-                    telegraph = is_telegraph_enabled_value(value);
+                    telegraph = parse_telegraph_flag(value) == Some(true);
                     return false;
                 }
             }
