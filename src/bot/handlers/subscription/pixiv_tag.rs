@@ -114,6 +114,11 @@ impl BotHandler {
         user_id: Option<UserId>,
         args_str: String,
     ) -> ResponseResult<()> {
+        if self.pixiv_client.is_none() {
+            bot.send_message(chat_id, "Pixiv 功能未启用").await?;
+            return Ok(());
+        }
+
         let parsed = args::parse_args(&args_str);
         let (query, settings, filter) = match parse_subscription(parsed.remaining) {
             Ok(value) => value,

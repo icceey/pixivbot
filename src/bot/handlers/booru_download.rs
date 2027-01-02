@@ -82,12 +82,13 @@ impl BotHandler {
 
         let caption = build_booru_caption(&titles, &failed);
 
-        if files.len() <= self.download_original_threshold as usize {
-            for (i, (path, name)) in files.iter().enumerate() {
-                let cap = if i == 0 { caption.as_str() } else { "" };
-                if let Err(e) = self.send_document(&bot, chat_id, path, name, cap).await {
-                    warn!("Failed to send booru document {}: {:#}", name, e);
-                }
+        if files.len() == 1 {
+            let (path, name) = &files[0];
+            if let Err(e) = self
+                .send_document(&bot, chat_id, path, name, caption.as_str())
+                .await
+            {
+                warn!("Failed to send booru document {}: {:#}", name, e);
             }
         } else {
             match self.create_zip_file(&files).await {

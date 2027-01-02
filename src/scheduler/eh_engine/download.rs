@@ -275,7 +275,7 @@ impl EhDownloadWorker {
                         .cleanup_eh_cache_orphans(
                             &self.cache_dir.join("eh_cache"),
                             self.startup_abort_uploader.as_deref(),
-                            self.config.send_archive,
+                            self.config.default_sends_archive(),
                         )
                         .await
                     {
@@ -296,7 +296,7 @@ impl EhDownloadWorker {
                 self.repo.as_ref(),
                 self.startup_abort_uploader.as_deref(),
                 self.config.download_poll_interval_sec.max(10) as i64,
-                self.config.send_archive,
+                self.config.default_sends_archive(),
             )
             .await
             {
@@ -323,7 +323,7 @@ impl EhDownloadWorker {
         if self.queue == EhDownloadQueue::Main {
             if let Some(job) = self
                 .repo
-                .claim_eh_download_job(self.queue, self.config.send_archive)
+                .claim_eh_download_job(self.queue, self.config.default_sends_archive())
                 .await?
             {
                 self.process(&job).await?;
@@ -339,7 +339,7 @@ impl EhDownloadWorker {
                 {
                     let Some(job) = self
                         .repo
-                        .claim_eh_download_job(self.queue, self.config.send_archive)
+                        .claim_eh_download_job(self.queue, self.config.default_sends_archive())
                         .await?
                     else {
                         break;
@@ -453,7 +453,11 @@ impl EhDownloadWorker {
         for delivery in deliveries {
             if !self
                 .repo
-                .eh_download_is_active(delivery.id, &delivery.status, self.config.send_archive)
+                .eh_download_is_active(
+                    delivery.id,
+                    &delivery.status,
+                    self.config.default_sends_archive(),
+                )
                 .await?
             {
                 continue;
@@ -550,7 +554,7 @@ impl EhDownloadWorker {
                         job.gid, reason
                     );
                     self.repo
-                        .evaluate_eh_job_liveness(job.id, self.config.send_archive)
+                        .evaluate_eh_job_liveness(job.id, self.config.default_sends_archive())
                         .await?;
                 }
             }
@@ -589,7 +593,7 @@ impl EhDownloadWorker {
                     );
                 }
                 self.repo
-                    .evaluate_eh_job_liveness(failed_job.id, self.config.send_archive)
+                    .evaluate_eh_job_liveness(failed_job.id, self.config.default_sends_archive())
                     .await?;
             }
             Err(error) => return Err(error),
@@ -766,7 +770,7 @@ impl EhDownloadWorker {
                     .await?;
             }
             self.repo
-                .evaluate_eh_job_liveness(job.id, self.config.send_archive)
+                .evaluate_eh_job_liveness(job.id, self.config.default_sends_archive())
                 .await?;
         } else {
             let expected_started_at = job.started_at.context(
@@ -789,7 +793,7 @@ impl EhDownloadWorker {
                 );
             }
             self.repo
-                .evaluate_eh_job_liveness(failed_job.id, self.config.send_archive)
+                .evaluate_eh_job_liveness(failed_job.id, self.config.default_sends_archive())
                 .await?;
         }
         Ok(())

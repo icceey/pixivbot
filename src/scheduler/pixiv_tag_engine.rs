@@ -1,5 +1,5 @@
 use crate::bot::notifier::Notifier;
-use crate::config::SchedulerConfig;
+use crate::config::PixivConfig;
 use crate::db::entities::{chats, subscriptions, tasks};
 use crate::db::repo::pixiv_tag::{TagDelivery, TagScan, TagSettings};
 use crate::db::repo::Repo;
@@ -39,21 +39,21 @@ impl PixivTagEngine {
         repo: Arc<Repo>,
         pixiv: PixivClient,
         notifier: Notifier,
-        config: &SchedulerConfig,
-        image_size: ImageSize,
+        tick_interval_sec: u64,
+        config: &PixivConfig,
     ) -> Self {
         Self {
             repo,
             pixiv,
             notifier,
-            tick_interval_sec: config.tick_interval_sec,
-            window_days: config.pixiv_tag_window_days,
-            window_hours: i64::from(config.pixiv_tag_window_days) * 24,
-            scan_target_hours: config.pixiv_tag_scan_target_hours,
-            scan_pages: config.pixiv_tag_scan_pages,
-            min_interval_sec: i64::from(config.pixiv_tag_scan_min_interval_minutes) * 60,
-            max_interval_sec: i64::from(config.pixiv_tag_scan_max_interval_minutes) * 60,
-            image_size,
+            tick_interval_sec,
+            window_days: config.tag_window_days,
+            window_hours: i64::from(config.tag_window_days) * 24,
+            scan_target_hours: config.tag_scan_target_hours,
+            scan_pages: config.tag_scan_pages,
+            min_interval_sec: i64::from(config.tag_scan_min_interval_minutes) * 60,
+            max_interval_sec: i64::from(config.tag_scan_max_interval_minutes) * 60,
+            image_size: config.image_size.to_pixiv_image_size(),
         }
     }
 

@@ -14,7 +14,7 @@ use super::download::archive_artifacts_for_job;
 use super::*;
 use crate::bot::notifier::Notifier;
 use crate::cache::FileCacheManager;
-use crate::config::EhentaiConfig;
+use crate::config::{EhentaiConfig, MultiDelivery};
 use crate::db::entities::{
     eh_download_completions, eh_download_queue, eh_gallery_jobs, eh_gallery_push_ledger,
     eh_gallery_results, eh_gp_spend_attempts, tasks,

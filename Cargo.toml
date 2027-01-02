@@ -66,6 +66,7 @@ serde_json.workspace = true
 teloxide = { version = "0.17.0", features = ["macros", "rustls", "throttle"], default-features = false }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "signal", "time"] }
+toml_edit = "0.23"
 tracing.workspace = true
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "chrono"] }

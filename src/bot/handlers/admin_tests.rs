@@ -19,7 +19,6 @@ fn message(chat: i64, actor: u64) -> Message {
 async fn fixture() -> (MockServer, ThrottledBot, BotHandler) {
     use crate::bot::notifier::Notifier;
     use crate::cache::FileCacheManager;
-    use crate::config::PixivConfig;
     use crate::pixiv::{client::PixivClient, downloader::Downloader};
     let server = MockServer::start().await;
     let sequence = Arc::new(std::sync::atomic::AtomicI32::new(100));
@@ -74,10 +73,7 @@ async fn fixture() -> (MockServer, ThrottledBot, BotHandler) {
     }
     let handler = BotHandler::new(crate::bot::BotHandlerConfig {
         repo,
-        pixiv_client: PixivClient::new(PixivConfig {
-            refresh_token: "fake".into(),
-        })
-        .unwrap(),
+        pixiv_client: Some(PixivClient::new("fake".into()).unwrap()),
         notifier: Notifier::new(
             bot.clone(),
             Arc::new(Downloader::new(
@@ -89,7 +85,6 @@ async fn fixture() -> (MockServer, ThrottledBot, BotHandler) {
         owner_id: Some(1),
         is_public_mode: false,
         image_size: pixiv_client::ImageSize::Large,
-        download_original_threshold: 3,
         require_mention_in_group: true,
         cache_dir: String::new(),
         log_dir: String::new(),

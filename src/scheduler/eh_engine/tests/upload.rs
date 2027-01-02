@@ -100,7 +100,7 @@ async fn two_telegraph_deliveries_upload_zip_and_create_page_once() {
         .mount(&tg_server)
         .await;
     let config = Arc::new(EhentaiConfig {
-        send_archive: false,
+        default_multi: vec![MultiDelivery::Telegraph],
         ..make_config()
     });
     let worker = EhUploadWorker::new(
@@ -340,7 +340,7 @@ async fn terminal_upload_notifies_each_telegraph_chat_once_and_never_archive_onl
         .await;
     let mut config = make_config();
     config.max_retry_count = 0;
-    config.send_archive = false;
+    config.default_multi = vec![MultiDelivery::Telegraph];
     let config = Arc::new(config);
     let worker = EhUploadWorker::new(
         Arc::clone(&repo),
@@ -751,7 +751,7 @@ async fn missing_upload_zip_redownloads_once_and_preserves_shared_telegraph_deli
     .await;
     std::fs::remove_file(&zip_path).unwrap();
     let mut cfg = make_config();
-    cfg.send_archive = false;
+    cfg.default_multi = vec![MultiDelivery::Telegraph];
     cfg.background_download_enabled = false;
     let config = Arc::new(cfg);
     eh_gallery_jobs::Entity::update_many()

@@ -144,10 +144,7 @@ async fn filtered_deliveries_can_qualify_again_after_candidate_refresh() {
     let server = MockServer::start().await;
     let engine = PixivTagEngine::new(
         repo.clone(),
-        PixivClient::new(PixivConfig {
-            refresh_token: "unused".to_string(),
-        })
-        .unwrap(),
+        PixivClient::new("unused".to_string()).unwrap(),
         Notifier::new(
             Bot::new("fake_token")
                 .set_api_url(url::Url::parse(&server.uri()).unwrap())
@@ -157,8 +154,8 @@ async fn filtered_deliveries_can_qualify_again_after_candidate_refresh() {
                 FileCacheManager::new(cache.path(), 7),
             )),
         ),
-        &serde_json::from_value(serde_json::json!({})).unwrap(),
-        ImageSize::Large,
+        30,
+        &PixivConfig::default(),
     );
     let mut illust = illustration(10, &server.uri(), 1);
     let now = Utc::now();
@@ -225,17 +222,14 @@ async fn scan_timing_catches_up_with_the_advancing_window() {
     );
     let engine = PixivTagEngine::new(
         repo.clone(),
-        PixivClient::new(PixivConfig {
-            refresh_token: "unused".to_string(),
-        })
-        .unwrap(),
+        PixivClient::new("unused".to_string()).unwrap(),
         notifier,
-        &serde_json::from_value(serde_json::json!({
-            "pixiv_tag_window_days": 1,
-            "pixiv_tag_scan_target_hours": 24
-        }))
-        .unwrap(),
-        ImageSize::Large,
+        30,
+        &PixivConfig {
+            tag_window_days: 1,
+            tag_scan_target_hours: 24,
+            ..Default::default()
+        },
     );
     let mut now = DateTime::parse_from_rfc3339("2026-10-24T12:00:00+09:00")
         .unwrap()
@@ -433,24 +427,15 @@ async fn failed_download_and_interrupted_send_resume_after_reopen() {
             FileCacheManager::new(dir.path().join("cache"), 7),
         )),
     );
-    let pixiv = PixivClient::new(PixivConfig {
-        refresh_token: "unused".to_string(),
-    })
-    .unwrap();
-    let config: SchedulerConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    let pixiv = PixivClient::new("unused".to_string()).unwrap();
+    let config = PixivConfig::default();
     let repo = Arc::new(open_repo(&url).await);
     let (task, sub, chat) = subscribe(&repo).await;
     let next_search = Local::now() + chrono::Duration::hours(12);
     repo.update_task_after_poll(task.id, next_search)
         .await
         .unwrap();
-    let engine = PixivTagEngine::new(
-        repo.clone(),
-        pixiv.clone(),
-        notifier.clone(),
-        &config,
-        ImageSize::Large,
-    );
+    let engine = PixivTagEngine::new(repo.clone(), pixiv.clone(), notifier.clone(), 30, &config);
     let now = Utc::now().timestamp();
     let illust = illustration(10, &server.uri(), 11);
     repo.enqueue_pixiv_tag_delivery(sub.id, &illust, now)
@@ -509,7 +494,7 @@ async fn failed_download_and_interrupted_send_resume_after_reopen() {
     repo.db().clone().close().await.unwrap();
     drop(repo);
     let repo = Arc::new(open_repo(&url).await);
-    let engine = PixivTagEngine::new(repo.clone(), pixiv, notifier, &config, ImageSize::Large);
+    let engine = PixivTagEngine::new(repo.clone(), pixiv, notifier, 30, &config);
     engine.tick(None).await.unwrap();
     assert!(
         repo.pixiv_push_progress(chat.id, illust.id)
@@ -754,10 +739,7 @@ async fn expired_history_waits_for_pending_deliveries_and_author_checkpoints() {
             FileCacheManager::new(cache.path(), 7),
         )),
     );
-    let pixiv = PixivClient::new(PixivConfig {
-        refresh_token: "unused".to_string(),
-    })
-    .unwrap();
+    let pixiv = PixivClient::new("unused".to_string()).unwrap();
     assert!(matches!(
         process_illust_push(
             &repo,
@@ -869,10 +851,7 @@ async fn concurrent_author_and_tag_pushes_send_once() {
             FileCacheManager::new(dir.path().join("cache"), 7),
         )),
     );
-    let pixiv = PixivClient::new(PixivConfig {
-        refresh_token: "unused".to_string(),
-    })
-    .unwrap();
+    let pixiv = PixivClient::new("unused".to_string()).unwrap();
     let repo = Arc::new(open_repo("sqlite::memory:").await);
     let (_, sub, chat) = subscribe(&repo).await;
     let author = repo

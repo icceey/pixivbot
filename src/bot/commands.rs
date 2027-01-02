@@ -77,34 +77,44 @@ pub enum Command {
 impl Command {
     /// 获取普通用户可见的命令列表
     pub fn user_commands(
+        has_pixiv: bool,
         has_booru: bool,
         has_ehentai: bool,
         has_telegraph: bool,
     ) -> Vec<BotCommand> {
-        let mut commands = vec![
-            BotCommand::new("sub", "订阅作者 - /sub [ch=<频道ID>] <id,...>"),
-            BotCommand::new("subrank", "订阅排行榜 - /subrank [ch=<频道ID>] <mode>"),
-            BotCommand::new(
-                "subtag",
-                "订阅标签热榜 - /subtag [ch=<频道ID>] <单个精确标签> [v=<浏览量>] [b=<收藏量>] [p=<收藏率>] [l=<图片数>] [+tag -tag]",
-            ),
-            BotCommand::new(
-                "unsubtag",
-                "取消标签热榜 - /unsubtag [ch=<频道ID>] <标签搜索词>",
-            ),
+        let mut commands = Vec::new();
+        if has_pixiv {
+            commands.extend([
+                BotCommand::new("sub", "订阅作者 - /sub [ch=<频道ID>] <id,...>"),
+                BotCommand::new("subrank", "订阅排行榜 - /subrank [ch=<频道ID>] <mode>"),
+                BotCommand::new(
+                    "subtag",
+                    "订阅标签热榜 - /subtag [ch=<频道ID>] <单个精确标签> [v=<浏览量>] [b=<收藏量>] [p=<收藏率>] [l=<图片数>] [+tag -tag]",
+                ),
+                BotCommand::new(
+                    "unsubtag",
+                    "取消标签热榜 - /unsubtag [ch=<频道ID>] <标签搜索词>",
+                ),
+            ]);
+        }
+        commands.extend([
             BotCommand::new("list", "列出当前订阅 - /list [ch=<频道ID>]"),
             BotCommand::new("unsub", "取消订阅作者 - /unsub [ch=<频道ID>] <id,...>"),
-            BotCommand::new(
+        ]);
+        if has_pixiv {
+            commands.push(BotCommand::new(
                 "unsubrank",
                 "取消订阅排行榜 - /unsubrank [ch=<频道ID>] <mode>",
-            ),
+            ));
+        }
+        commands.extend([
             BotCommand::new("unsubthis", "回复消息取消对应订阅"),
             BotCommand::new("settings", "显示和管理聊天设置"),
             BotCommand::new(
                 "download",
                 "下载作品原图或集合 ZIP - /download <链接|作品ID>",
             ),
-        ];
+        ]);
 
         if has_booru {
             commands.extend([
@@ -154,11 +164,12 @@ impl Command {
 
     /// 获取管理员可见的命令列表（包含普通命令 + 管理员命令）
     pub fn admin_commands(
+        has_pixiv: bool,
         has_booru: bool,
         has_ehentai: bool,
         has_telegraph: bool,
     ) -> Vec<BotCommand> {
-        let mut cmds = Self::user_commands(has_booru, has_ehentai, has_telegraph);
+        let mut cmds = Self::user_commands(has_pixiv, has_booru, has_ehentai, has_telegraph);
         cmds.extend([
             BotCommand::new(
                 "enablechat",
@@ -174,11 +185,12 @@ impl Command {
 
     /// 获取 Owner 可见的完整命令列表（包含所有命令）
     pub fn owner_commands(
+        has_pixiv: bool,
         has_booru: bool,
         has_ehentai: bool,
         has_telegraph: bool,
     ) -> Vec<BotCommand> {
-        let mut cmds = Self::admin_commands(has_booru, has_ehentai, has_telegraph);
+        let mut cmds = Self::admin_commands(has_pixiv, has_booru, has_ehentai, has_telegraph);
         cmds.extend([
             BotCommand::new(
                 "setadmin",

@@ -40,8 +40,7 @@ pub(super) fn make_config() -> EhentaiConfig {
         download_poll_interval_sec: 60,
         max_push_per_tick: 3,
         max_retry_count: 3,
-        send_archive: true,
-        upload_telegraph: true,
+        default_multi: vec![MultiDelivery::Zip, MultiDelivery::Telegraph],
         ..Default::default()
     }
 }

@@ -40,6 +40,7 @@ pub async fn run(
 ) -> Result<()> {
     info!("Starting Telegram Bot...");
 
+    let has_pixiv = handler.pixiv_client.is_some();
     let has_booru = !handler.booru_registry.is_empty();
     let has_ehentai = handler.eh_client.is_some();
     let has_telegraph = handler.has_telegraph;
@@ -72,7 +73,15 @@ pub async fn run(
     let settings_storage = SettingsStorage::default();
 
     // 设置命令可见性
-    setup_commands(&bot, &repo, has_booru, has_ehentai, has_telegraph).await;
+    setup_commands(
+        &bot,
+        &repo,
+        has_pixiv,
+        has_booru,
+        has_ehentai,
+        has_telegraph,
+    )
+    .await;
     if *shutdown.borrow() {
         return Ok(());
     }
@@ -727,6 +736,7 @@ async fn handle_chat_migration(msg: Message, repo: Arc<Repo>) -> HandlerResult {
 async fn setup_commands(
     bot: &ThrottledBot,
     repo: &Repo,
+    has_pixiv: bool,
     has_booru: bool,
     has_ehentai: bool,
     has_telegraph: bool,
@@ -734,6 +744,7 @@ async fn setup_commands(
     // 1. 设置默认命令（所有用户都能看到的基础命令）
     if let Err(e) = bot
         .set_my_commands(Command::user_commands(
+            has_pixiv,
             has_booru,
             has_ehentai,
             has_telegraph,
@@ -748,6 +759,7 @@ async fn setup_commands(
 
     if let Err(e) = bot
         .set_my_commands(Command::admin_commands(
+            has_pixiv,
             has_booru,
             has_ehentai,
             has_telegraph,
@@ -764,10 +776,10 @@ async fn setup_commands(
             for user in admin_users {
                 let commands = match user.role {
                     UserRole::Owner => {
-                        Command::owner_commands(has_booru, has_ehentai, has_telegraph)
+                        Command::owner_commands(has_pixiv, has_booru, has_ehentai, has_telegraph)
                     }
                     UserRole::Admin => {
-                        Command::admin_commands(has_booru, has_ehentai, has_telegraph)
+                        Command::admin_commands(has_pixiv, has_booru, has_ehentai, has_telegraph)
                     }
                     UserRole::User => continue, // 不应该出现，但以防万一
                 };

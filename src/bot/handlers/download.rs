@@ -10,6 +10,7 @@ use crate::bot::link_handler::{
 use crate::bot::notifier::ThrottledBot;
 use crate::bot::BotHandler;
 use crate::db::repo::eh_gallery_jobs::EhGalleryVariant;
+use crate::pixiv::client::PixivClient;
 use anyhow::{Context, Result};
 use chrono::Local;
 use regex::Regex;
@@ -177,7 +178,8 @@ impl BotHandler {
         // Handle eh gallery download via the download queue
         if let EhDownloadInput::Single(gid, token) = eh_decision {
             if let Some(eh_client) = &self.eh_client {
-                if !self.eh_config.send_archive {
+                let sends_archive = self.eh_config.default_sends_archive();
+                if !sends_archive {
                     let hint = if self.has_telegraph {
                         "❌ 当前未启用 E-Hentai ZIP 投递，请使用 /telegraph 或 /edl <url> telegraph=on。"
                     } else {
@@ -212,7 +214,7 @@ impl BotHandler {
                         crate::db::repo::eh_download_queue::SOURCE_DIRECT,
                         &variant,
                         fingerprint.as_deref(),
-                        self.eh_config.send_archive,
+                        sends_archive,
                     )
                     .await
                 {
@@ -240,6 +242,11 @@ impl BotHandler {
             illust_ids.len(),
             booru_refs.len()
         );
+
+        if !illust_ids.is_empty() && booru_refs.is_empty() && self.pixiv_client.is_none() {
+            bot.send_message(chat_id, "Pixiv 功能未启用").await?;
+            return Ok(());
+        }
 
         let bot_clone = bot.clone();
         let action_task = tokio::spawn(async move {
@@ -330,13 +337,18 @@ impl BotHandler {
         chat_id: ChatId,
         illust_ids: Vec<u64>,
     ) -> ResponseResult<()> {
+        let Some(pixiv_client) = &self.pixiv_client else {
+            bot.send_message(chat_id, "Pixiv 功能未启用").await?;
+            return Ok(());
+        };
+
         let mut failed_ids = Vec::new();
         let mut all_files: Vec<(PathBuf, String)> = Vec::new(); // (path, sanitized_filename)
         let mut work_info: Vec<(String, String)> = Vec::new(); // (title, artist)
 
         // Download all illusts
         for illust_id in &illust_ids {
-            match self.download_illust(*illust_id).await {
+            match self.download_illust(pixiv_client, *illust_id).await {
                 Ok((files, title, artist)) => {
                     all_files.extend(files);
                     work_info.push((title, artist));
@@ -356,19 +368,15 @@ impl BotHandler {
         // Build caption with work info and errors
         let caption = self.build_download_caption(&work_info, &failed_ids);
 
-        // Send files based on threshold
-        let threshold = self.download_original_threshold as usize;
-        if all_files.len() <= threshold {
-            // Within threshold - send each file separately
-            for (idx, (path, filename)) in all_files.iter().enumerate() {
-                // Only show caption on first file
-                let cap = if idx == 0 { caption.as_str() } else { "" };
-                if let Err(e) = self.send_document(&bot, chat_id, path, filename, cap).await {
-                    error!("Failed to send document {}: {:#}", filename, e);
-                    let _ = bot.send_message(chat_id, "❌ 发送文件失败").await;
-                    break;
-                }
-                // Rate limiting is now handled by the Throttle adaptor
+        // Default rule: 1 file -> send document, >=2 files -> ZIP
+        if all_files.len() == 1 {
+            let (path, filename) = &all_files[0];
+            if let Err(e) = self
+                .send_document(&bot, chat_id, path, filename, caption.as_str())
+                .await
+            {
+                error!("Failed to send document {}: {:#}", filename, e);
+                let _ = bot.send_message(chat_id, "❌ 发送文件失败").await;
             }
         } else {
             // Exceeds threshold - create ZIP and send
@@ -402,13 +410,13 @@ impl BotHandler {
     /// Download a single illust and return file paths with metadata
     async fn download_illust(
         &self,
+        pixiv_client: &PixivClient,
         illust_id: u64,
     ) -> Result<(Vec<(PathBuf, String)>, String, String)> {
         info!("Downloading illust {}", illust_id);
 
         // Get illust details
-        let illust = self
-            .pixiv_client
+        let illust = pixiv_client
             .get_illust_detail(illust_id)
             .await
             .context("Failed to fetch illust details")?;
@@ -417,8 +425,7 @@ impl BotHandler {
         if illust.is_ugoira() {
             #[cfg(feature = "ffmpeg-codec")]
             {
-                let metadata = self
-                    .pixiv_client
+                let metadata = pixiv_client
                     .get_ugoira_metadata(illust_id)
                     .await
                     .context("Failed to fetch ugoira metadata")?;
@@ -588,6 +595,11 @@ impl BotHandler {
         chat_id: ChatId,
         illust_id: u64,
     ) -> ResponseResult<()> {
+        if self.pixiv_client.is_none() {
+            bot.send_message(chat_id, "Pixiv 功能未启用").await?;
+            return Ok(());
+        }
+
         info!(
             "Processing download callback for illust {} in chat {}",
             illust_id, chat_id

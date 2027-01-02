@@ -1,5 +1,4 @@
 use super::PixivGallery;
-use crate::config::PixivConfig;
 use anyhow::{anyhow, Context, Result};
 use pixiv_client::{self, Illust};
 use serde::{Deserialize, Serialize};
@@ -163,8 +162,8 @@ impl OriginalWork {
 }
 
 impl PixivClient {
-    pub fn new(config: PixivConfig) -> Result<Self> {
-        let client = pixiv_client::PixivClient::new(config.refresh_token)?;
+    pub fn new(refresh_token: String) -> Result<Self> {
+        let client = pixiv_client::PixivClient::new(refresh_token)?;
 
         Ok(Self {
             client: Arc::new(client),
@@ -565,10 +564,7 @@ mod tests {
             ..Default::default()
         };
         cursor.queue_static_works([manga, single]);
-        let client = PixivClient::new(PixivConfig {
-            refresh_token: String::new(),
-        })
-        .unwrap();
+        let client = PixivClient::new(String::new()).unwrap();
         let source = PixivGallery::Bookmarks(1);
         cursor.title = Some("春色的公开收藏".into());
         let (first, next, title) = client

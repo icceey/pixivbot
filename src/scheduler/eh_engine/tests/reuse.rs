@@ -210,7 +210,7 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
         make_eh_client(&eh_server),
         None,
         Arc::new(EhentaiConfig {
-            send_archive: false,
+            default_multi: vec![MultiDelivery::Telegraph],
             ..make_config()
         }),
     )
@@ -331,7 +331,7 @@ async fn fingerprint_change_forces_full_refetch() {
     )
     .await;
     let no_archive_config = Arc::new(EhentaiConfig {
-        send_archive: false,
+        default_multi: vec![MultiDelivery::Telegraph],
         ..make_config()
     });
     EhDownloadWorker::new(

@@ -35,6 +35,10 @@ impl BotHandler {
         let Some(parsed) = parse_collection_command(msg, args, &self.booru_registry) else {
             return Ok(false);
         };
+        if matches!(parsed, Ok(CollectionSource::Pixiv(_))) && self.pixiv_client.is_none() {
+            bot.send_message(chat_id, "Pixiv 功能未启用").await?;
+            return Ok(true);
+        }
         if telegraph && !self.has_telegraph {
             bot.send_message(
                 chat_id,

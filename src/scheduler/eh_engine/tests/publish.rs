@@ -287,7 +287,7 @@ async fn test_publish_terminal_send_failure_is_delivery_local_and_keeps_shared_f
     setup_chat(&repo, -100, true).await;
     let tg_server = MockServer::start().await;
     let mut cfg = make_config();
-    cfg.send_archive = true;
+    cfg.default_multi = vec![MultiDelivery::Zip, MultiDelivery::Telegraph];
     cfg.max_retry_count = 0;
     let config = Arc::new(cfg);
     let temp_dir = tempfile::tempdir().unwrap();

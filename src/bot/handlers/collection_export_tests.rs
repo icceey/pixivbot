@@ -4,7 +4,7 @@ use crate::bot::{
     BotHandler,
 };
 use crate::cache::FileCacheManager;
-use crate::config::{BooruSiteConfig, EhentaiConfig, PixivConfig};
+use crate::config::{BooruSiteConfig, EhentaiConfig};
 use crate::db::repo::{tests_helpers::setup_test_db, Repo};
 use crate::db::types::UserRole;
 use crate::pixiv::{client::PixivClient, downloader::Downloader};
@@ -153,10 +153,7 @@ fn collection_harness(
         "name": "pool-test", "engine_type": "danbooru", "base_url": base
     }))
     .unwrap();
-    let pixiv_client = PixivClient::new(PixivConfig {
-        refresh_token: "fake".into(),
-    })
-    .unwrap();
+    let pixiv_client = PixivClient::new("fake".into()).unwrap();
     let downloader = Arc::new(Downloader::new(
         reqwest::Client::new(),
         FileCacheManager::new(cache, 7),
@@ -165,13 +162,12 @@ fn collection_harness(
     let wakeup = Arc::new(tokio::sync::Notify::new());
     let handler = BotHandler::new(crate::bot::BotHandlerConfig {
         repo: repo.clone(),
-        pixiv_client: pixiv_client.clone(),
+        pixiv_client: Some(pixiv_client.clone()),
         notifier: Notifier::new(bot.clone(), downloader.clone()),
         default_sensitive_tags: vec![],
         owner_id: None,
         is_public_mode: false,
         image_size: pixiv_client::ImageSize::Large,
-        download_original_threshold: 3,
         require_mention_in_group: true,
         cache_dir: String::new(),
         log_dir: String::new(),
@@ -184,7 +180,7 @@ fn collection_harness(
     let engine = CollectionEngine::new(CollectionEngineConfig {
         repo,
         bot,
-        pixiv_client,
+        pixiv_client: Some(pixiv_client),
         downloader,
         booru_registry,
         telegraph: Some(TelegraphPublisher::new(

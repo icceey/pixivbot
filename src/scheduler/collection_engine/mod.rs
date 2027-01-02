@@ -42,7 +42,7 @@ pub(crate) enum CollectionSource {
 pub struct CollectionEngineConfig {
     pub repo: Arc<Repo>,
     pub bot: ThrottledBot,
-    pub pixiv_client: PixivClient,
+    pub pixiv_client: Option<PixivClient>,
     pub downloader: Arc<Downloader>,
     pub booru_registry: Arc<BooruSiteRegistry>,
     pub telegraph: Option<TelegraphPublisher>,
@@ -53,7 +53,7 @@ pub struct CollectionEngineConfig {
 pub struct CollectionEngine {
     repo: Arc<Repo>,
     bot: ThrottledBot,
-    pixiv_client: PixivClient,
+    pixiv_client: Option<PixivClient>,
     downloader: Arc<Downloader>,
     booru_registry: Arc<BooruSiteRegistry>,
     telegraph: Option<TelegraphPublisher>,
@@ -217,10 +217,15 @@ impl CollectionEngine {
         let raw_cursor = job.cursor.as_deref();
         let (images, mut next, title) = match &source {
             CollectionSource::Pixiv(gallery) => {
+                let Some(pixiv_client) = &self.pixiv_client else {
+                    self.repo.fail_collection_job(job.id).await?;
+                    self.notify_collection_problem(job, "Pixiv 功能未启用")
+                        .await;
+                    return Ok(());
+                };
                 let cursor: Option<crate::pixiv::GalleryCursor> =
                     raw_cursor.map(serde_json::from_str).transpose()?;
-                let (images, next, title) = self
-                    .pixiv_client
+                let (images, next, title) = pixiv_client
                     .gallery_image_batch(gallery, cursor, limit)
                     .await
                     .context(CollectionRetryStage::Preparing)?;

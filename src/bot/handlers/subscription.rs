@@ -19,7 +19,7 @@ mod tests {
     use crate::bot::notifier::Notifier;
     use crate::bot::BotHandler;
     use crate::cache::FileCacheManager;
-    use crate::config::{EhentaiConfig, PixivConfig};
+    use crate::config::EhentaiConfig;
     use crate::db::repo::tests_helpers;
     use crate::db::types::{TagFilter, TaskType};
     use crate::pixiv::client::PixivClient;
@@ -162,16 +162,12 @@ mod tests {
         ));
         let handler = BotHandler::new(crate::bot::BotHandlerConfig {
             repo: Arc::clone(&repo),
-            pixiv_client: PixivClient::new(PixivConfig {
-                refresh_token: "fake_refresh_token".to_string(),
-            })
-            .unwrap(),
+            pixiv_client: Some(PixivClient::new("fake_refresh_token".to_string()).unwrap()),
             notifier: Notifier::new(bot.clone(), downloader),
             default_sensitive_tags: Vec::new(),
             owner_id: None,
             is_public_mode: false,
             image_size: pixiv_client::ImageSize::Large,
-            download_original_threshold: 3,
             require_mention_in_group: true,
             cache_dir: "data/test_cache".to_string(),
             log_dir: "data/test_logs".to_string(),

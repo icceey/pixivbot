@@ -380,7 +380,8 @@ impl BotHandler {
             return Ok(());
         }
 
-        if !self.eh_config.send_archive && !telegraph {
+        let sends_archive = self.eh_config.default_sends_archive();
+        if !sends_archive && !telegraph {
             let _ = bot
                 .send_message(
                     chat_id,
@@ -439,7 +440,7 @@ impl BotHandler {
                 SOURCE_DIRECT,
                 &variant,
                 Some(&fingerprint),
-                self.eh_config.send_archive,
+                sends_archive,
             )
             .await
         {
@@ -588,7 +589,7 @@ impl BotHandler {
                 SOURCE_DIRECT,
                 &variant,
                 Some(&fingerprint),
-                self.eh_config.send_archive,
+                self.eh_config.default_sends_archive(),
             )
             .await
         {

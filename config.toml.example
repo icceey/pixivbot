@@ -13,65 +13,78 @@ bot_mode = "private"  # Bot mode: "private" (chats disabled by default) or "publ
                                    # Note: Each chat can override this via /settings → "群组命令响应"
                                    # When enabled globally, individual chats can still allow responses without @mention
 
-[pixiv]
-refresh_token = "YOUR_PIXIV_REFRESH_TOKEN"
-
 [database]
 url = "sqlite:./data/pixivbot.db?mode=rwc"
 
 [logging]
 level = "info"
-dir = "./data/logs"
+dir = "data/logs"
 
 [scheduler]
 # Tick interval in seconds (how often to check for pending tasks)
 tick_interval_sec = 30
-# Random interval range for task execution (in seconds)
-# Default: 2-3 hours
-min_task_interval_sec = 7200
-max_task_interval_sec = 10800
+# Cache directory path for downloaded images and E-Hentai archives
+cache_dir = "data/cache"
 # Cache retention period in days (how long to keep downloaded images)
 cache_retention_days = 7
-# Cache directory path for downloaded images
-cache_dir = "data/cache"
 # Maximum retry count for failed pushes (default: 3, <=0 means no retry)
 max_retry_count = 3
-# Ranking task execution time in HH:MM format (default: "19:00" local time)
-ranking_execution_time = "19:00"
-# Pixiv tag observation window in days (positive integer)
-pixiv_tag_window_days = 7
-# Target scan duration in hours; polling intervals follow the publication time span scanned
-pixiv_tag_scan_target_hours = 12
-# Maximum search pages per task execution (positive integer)
-pixiv_tag_scan_pages = 3
-# Scan interval bounds in minutes (0 < min <= max)
-pixiv_tag_scan_min_interval_minutes = 5
-pixiv_tag_scan_max_interval_minutes = 1440
-# Author name update time in HH:MM format (default: "21:00" local time)
-# Updates subscribed author names daily to sync with Pixiv profile changes
-author_name_update_time = "21:00"
-# Extra retry attempts per collection export batch (defaults to ehentai.max_retry_count)
-# collection_max_retry_count = 10
+# Extra retry attempts per collection export / async publish batch (default: 10, 0 disables retries)
+export_max_retry_count = 10
 
 [content]
 # Default sensitive tags for new chats. Each chat can customize their own sensitive tags.
 # When blur_sensitive is enabled for a chat, images containing these tags will be spoiler-blurred.
 sensitive_tags = ["R-18", "R-18G", "NSFW"]
-# Default image size for push notifications: "original", "large", "medium", or "square_medium"
-# Default: "large" (balances quality and size)
-# Note: Download feature always uses original size
-image_size = "large"
-# Threshold for sending original images in download command (1-10)
-# When total images <= this value, send each image separately as original files
-# When total images > this value, pack all images into a ZIP file
-# Default: 1 (only single-image works are sent as original files)
-download_original_threshold = 1
 
 # ----------------------------------------------------------------------------
-# Booru sites (optional). Add one [[booru.sites]] block per site to subscribe.
+# Pixiv channel (optional). Omit [pixiv], leave refresh_token unset, or set
+# enabled = false to run the bot without Pixiv (e.g., Booru / E-Hentai only).
 # ----------------------------------------------------------------------------
+[pixiv]
+enabled = true
+refresh_token = "YOUR_PIXIV_REFRESH_TOKEN"
+# Default image size for photo/album previews: "original", "large", "medium", or "square_medium"
+# Note: file/zip/telegraph deliveries always fetch original images.
+image_size = "large"
+# Default delivery modes for single-image works: non-empty combination of "photo", "file"
+default_single = ["photo"]
+# Default delivery modes for multi-image works: non-empty combination of "album", "file", "zip", "telegraph"
+default_multi = ["album"]
+# Random poll interval range for author subscriptions (seconds, default: 2-3 hours)
+min_interval_sec = 7200
+max_interval_sec = 10800
+# Daily ranking execution time in HH:MM format (local time, default: "19:00")
+ranking_execution_time = "19:00"
+# Daily author display-name sync time in HH:MM format (local time, default: "21:00")
+author_name_update_time = "21:00"
+# Pixiv tag observation window in days (positive integer)
+tag_window_days = 7
+# Target scan duration in hours; polling intervals follow the publication time span scanned
+tag_scan_target_hours = 12
+# Maximum search pages per tag-ranking task execution (positive integer)
+tag_scan_pages = 3
+# Tag-ranking scan interval bounds in minutes (0 < min <= max)
+tag_scan_min_interval_minutes = 5
+tag_scan_max_interval_minutes = 1440
+
+# ----------------------------------------------------------------------------
+# Booru channel (optional). Add one [[booru.sites]] block per site to subscribe.
+# ----------------------------------------------------------------------------
+# [booru]
+# # Default delivery modes for Booru posts (single image): non-empty combination of "photo", "file"
+# default_single = ["photo"]
+# # Grace window (hours) for score/fav filtered tag subscriptions (default: 48)
+# grace_window_hours = 48
+# # Number of top posts fetched per ranking/popular poll (default: 20)
+# ranking_top_n = 20
+# # Maximum pushed post IDs retained per ranking/random subscription (default: 500)
+# ranking_pushed_cap = 500
+# # Maximum pushed post IDs retained within the grace window (default: 500)
+# hot_posts_cap = 500
+#
 # [[booru.sites]]
-# name = "yandere"                       # Unique short identifier used in commands
+# name = "yandere"                       # Unique short identifier (no spaces, ':', or '=')
 # engine_type = "moebooru"               # "moebooru" | "danbooru" | "gelbooru"
 # base_url = "https://yande.re"
 # # username = "your_username"           # Optional: API auth
@@ -93,15 +106,98 @@ download_original_threshold = 1
 # # bypass = { mode = "flaresolverr", endpoint = "http://flaresolverr:8191/v1", max_timeout_ms = 60000, session = "pixivbot" }
 
 # ----------------------------------------------------------------------------
-# Shared Telegraph publishing (optional). Used by /telegraph for Pixiv, Booru,
-# and E-Hentai galleries as well as EH subscription Telegraph pushes.
+# E-Hentai / ExHentai customization. EH is enabled by default; this section
+# customizes site, credentials, resolutions, and delivery defaults. Set
+# `enabled = false` to explicitly disable EH features.
+# ----------------------------------------------------------------------------
+# [ehentai]
+# # Whether the E-Hentai / ExHentai feature is enabled (default: true).
+# # When set to false, all EH commands and subscription features are disabled.
+# enabled = true
+# # Site: "e-hentai" (public, no auth required) or "exhentai" (requires cookies)
+# site = "e-hentai"
+# # Required for exhentai, recommended for e-hentai:
+# # ipb_member_id = "12345"
+# # ipb_pass_hash = "abcdef0123456789abcdef0123456789"
+# # igneous = "abcdef"           # Required for exhentai only
+# # Image resolution for subscription archive downloads: "780x", "980x", "1280x",
+# # or "original" (logged-in, costs GP/credits). Donor resolutions require a
+# # separate H@H Downloader and are rejected by direct archive downloads.
+# # Unavailable resamples fall back to the original archive, subject to its
+# # own GP cost and size limits. This also applies to direct downloads below.
+# subscription_resolution = "1280x"
+# # Image resolution for on-demand /download and /telegraph downloads: "780x",
+# # "980x", "1280x", or "original" (default: "1280x").
+# download_resolution = "1280x"
+# # Default delivery modes for single-page galleries: non-empty combination of "photo", "file"
+# default_single = ["photo"]
+# # Default delivery modes for multi-page galleries: non-empty combination of
+# # "album", "file", "zip", "telegraph" (default: ["zip"]).
+# # Including "telegraph" requires [telegraph] to be configured below.
+# default_multi = ["zip"]
+# # Poll interval range (seconds) for subscription checks
+# min_interval_sec = 1800        # default: 30 min
+# max_interval_sec = 3600        # default: 1 hour
+# # Max galleries to push per tick (default: 3)
+# max_push_per_tick = 3
+# # Extra attempts per EH job (default: 10, 0 disables task retries).
+# # Retry delay doubles from 2 minutes, capped at 24 hours.
+# max_retry_count = 10
+# # Scan window (hours) for rating-filtered subscriptions (default: 48)
+# scan_window_hours = 48
+# # Download rate limiting (default: 7 GiB per 7 days / 168 hours)
+# download_rate_limit_gb = 7
+# download_rate_window_hours = 168
+# # Maximum selected EH archive estimate for logged-in archive downloads, in MiB.
+# # Parsed from the archiver page before the GP-spending archive POST.
+# # Oversized archives fail permanently without download retries.
+# # Set to 0 to disable this selected archive limit.
+# max_archive_size_mb = 300
+# # Maximum GP cost allowed for a single archive download (default: 0).
+# # A numeric GP cost above this threshold permanently fails the queue entry.
+# # 0 permits only Gp(0), Free, and Unlocked archive costs.
+# # Insufficient Funds / N/A / Unknown, rolling GP budget, and byte-rate limits
+# # defer regardless of this setting.
+# max_archive_gp_cost = 0
+# # Maximum total GP that can be spent on archive downloads within the rolling
+# # window configured by `gp_rate_window_hours` (default: 0 = no rolling GP budget
+# # beyond the per-archive `max_archive_gp_cost` check).
+# gp_rate_limit = 0
+# # Rolling window length (in hours) for `gp_rate_limit` (default: 24).
+# gp_rate_window_hours = 24
+# # Idle wait for EH download, upload, delivery, and rewrite workers (seconds, default: 60, minimum: 10).
+# # Ready jobs are processed continuously; retry backoff and rate limits still apply.
+# # Also controls the wait between orphan cache cleanup sweeps (minimum: 10s).
+# # Cleanup runs alongside downloads; failed Abort attempts retain files for retry.
+# download_poll_interval_sec = 60
+# # Maximum HTTP Range connections used by one authenticated archive.
+# # Default: 1. Values above 1 enable dynamic multipart transfer; 0 is invalid.
+# # This is independent of background_download_concurrency below.
+# archive_download_concurrency = 1
+# # Run repeated slow archive downloads in background so the main queue can continue.
+# background_download_enabled = true
+# background_download_concurrency = 2
+# background_download_max_attempts = 6
+# # Max pushed GIDs to remember per subscription (default: 500)
+# pushed_cap = 500
+# # Maximum concurrent Telegram delivery futures (default: 2; clamped to 1..=10).
+# # This controls delivery futures only; the existing Throttle<Bot> remains the
+# # Telegram rate-limit authority.
+# publish_concurrency = 2
+# # Whole-delivery deadline, including throttling and chat-lock waits (seconds, 1..=86400).
+# # Stale publish claims recover at this age; already persisted sent markers are kept.
+# # Telegram may have accepted a timed-out request: retries can duplicate an unmarked send.
+# publish_timeout_sec = 600
+
+# ----------------------------------------------------------------------------
+# Shared Telegraph publishing (optional). Completely independent of [ehentai];
+# shared across all channels for multi=tg, /telegraph, and /download ... out=tg.
 # Image hosting is configured in [image_upload] below.
 # ----------------------------------------------------------------------------
 # [telegraph]
-# # Telegraph access token (create at https://api.telegra.ph/createAccount).
-# # If omitted, falls back to the legacy [ehentai].telegraph_access_token field.
+# # Persistent Telegraph access token (create at https://api.telegra.ph/createAccount).
 # # access_token = "your_telegraph_token"
-# # Auto-create an ephemeral Telegraph account at startup when no token is set.
+# # Auto-create an ephemeral Telegraph account at startup when no token is set (default: false).
 # # auto_create_account = false
 
 # ----------------------------------------------------------------------------
@@ -125,6 +221,12 @@ download_original_threshold = 1
 # ----------------------------------------------------------------------------
 # [image_upload]
 # provider = "pixi"
+#
+# [image_upload.catbox]
+# # Catbox uploads are public; userhash is optional. Anonymous uploads cannot be
+# # deleted through the Catbox API later.
+# api_url = "https://catbox.moe/user/api.php"
+# # userhash = "your_catbox_userhash"
 #
 # [image_upload.s3]
 # endpoint_url = "https://<account>.r2.cloudflarestorage.com"
@@ -177,98 +279,6 @@ download_original_threshold = 1
 # # UploadPart, ListParts, CompleteMultipartUpload, AbortMultipartUpload, and HEAD
 # # never carry it. The compatible single-Put ZIP fallback still signs it on PutObject.
 # # A standard empty success or explicit unsupported S3 Error falls back per image;
-# # protocol, authentication, and transient failures are reported instead.
+# # protocol, authentication, and transient failures are reported instead of being
+# # downgraded.
 # zip_extract_enabled = true
-#
-# [image_upload.catbox]
-# # Catbox uploads are public; userhash is optional. Anonymous uploads cannot be
-# # deleted through the Catbox API later.
-# api_url = "https://catbox.moe/user/api.php"
-# # userhash = "your_catbox_userhash"
-
-# ----------------------------------------------------------------------------
-# E-Hentai / ExHentai customization. EH is enabled by default; this section
-# customizes site, credentials, and resolutions. Set `enabled = false` to
-# explicitly disable EH features.
-# ----------------------------------------------------------------------------
-# [ehentai]
-# # Whether the E-Hentai / ExHentai feature is enabled (default: true).
-# # When set to false, all EH commands and subscription features are disabled.
-# # enabled = true
-# # enabled = false   # Explicitly disable EH features
-# # Site: "e-hentai" (public, no auth required) or "exhentai" (requires cookies)
-# site = "e-hentai"
-# # Required for exhentai, recommended for e-hentai:
-# # ipb_member_id = "12345"
-# # ipb_pass_hash = "abcdef0123456789abcdef0123456789"
-# # igneous = "abcdef"           # Required for exhentai only
-# # Image resolution for subscription archive downloads: "780x", "980x", "1280x",
-# # or "original" (logged-in, costs GP/credits). Donor resolutions require a
-# # separate H@H Downloader and are rejected by direct archive downloads.
-# # Unavailable resamples fall back to the original archive, subject to its
-# # own GP cost and size limits. This also applies to /edl downloads below.
-# subscription_resolution = "1280x"
-# # Image resolution for /edl direct downloads: "780x", "980x", "1280x", or
-# # "original" (default: "1280x"). Donor resolutions require a separate H@H
-# # Downloader and are rejected by direct archive downloads.
-# download_resolution = "1280x"
-# # Send archive ZIP to chat (default: true).
-# send_archive = true
-# # Upload to Telegraph and send link for subscription updates (default: false)
-# # Requires [telegraph].access_token (or auto_create_account). Image hosting uses [image_upload].
-# upload_telegraph = false
-# # Poll interval range (seconds) for subscription checks
-# min_interval_sec = 1800        # default: 30 min
-# max_interval_sec = 3600        # default: 1 hour
-# # Legacy alias for [telegraph].access_token (prefer [telegraph].access_token)
-# # telegraph_access_token = "your_telegraph_token"
-# # Max galleries to push per tick (default: 3)
-# max_push_per_tick = 3
-# # Maximum HTTP Range connections used by one authenticated archive.
-# # Default: 1. Values above 1 enable dynamic multipart transfer; 0 is invalid.
-# # This is independent of background_download_concurrency below.
-# archive_download_concurrency = 1
-# # Run repeated slow archive downloads in background so the main queue can continue.
-# background_download_enabled = true
-# background_download_concurrency = 2
-# background_download_max_attempts = 6
-# # Maximum concurrent Telegram delivery futures (default: 2; clamped to 1..=10).
-# # This controls delivery futures only; the existing Throttle<Bot> remains the
-# # Telegram rate-limit authority.
-# publish_concurrency = 2
-# # Whole-delivery deadline, including throttling and chat-lock waits (seconds, 1..=86400).
-# # Stale publish claims recover at this age; already persisted sent markers are kept.
-# # Telegram may have accepted a timed-out request: retries can duplicate an unmarked send.
-# publish_timeout_sec = 600
-# # Extra attempts per EH job or collection export batch (default: 10, 0 disables task retries).
-# # Retry delay doubles from 2 minutes, capped at 24 hours.
-# max_retry_count = 10
-# # 48h scan window for rating-filtered subscriptions (default: 48)
-# scan_window_hours = 48
-# # Download rate limiting (default: 7 GB per 7 days / 168 hours)
-# download_rate_limit_gb = 7
-# download_rate_window_hours = 168
-# # Maximum selected EH archive estimate for logged-in archive downloads, in MiB.
-# # Parsed from the archiver page before the GP-spending archive POST.
-# # Oversized archives fail permanently without download retries.
-# # Set to 0 to disable this selected archive limit.
-# max_archive_size_mb = 300
-# # Maximum GP cost allowed for a single archive download (default: 0).
-# # A numeric GP cost above this threshold permanently fails the queue entry.
-# # 0 permits only Gp(0), Free, and Unlocked archive costs.
-# # Insufficient Funds / N/A / Unknown, rolling GP budget, and byte-rate limits
-# # defer regardless of this setting.
-# max_archive_gp_cost = 0
-# # Maximum total GP that can be spent on archive downloads within the rolling
-# # window configured by `gp_rate_window_hours` (default: 0 = no daily GP budget
-# # beyond the per-archive `max_archive_gp_cost` check).
-# gp_rate_limit = 0
-# # Rolling window length (in hours) for `gp_rate_limit` (default: 24).
-# gp_rate_window_hours = 24
-# # Idle wait for EH download, upload, delivery, and rewrite workers (seconds, default: 60, minimum: 10).
-# # Ready jobs are processed continuously; retry backoff and rate limits still apply.
-# # Also controls the wait between orphan cache cleanup sweeps (minimum: 10s).
-# # Cleanup runs alongside downloads; failed Abort attempts retain files for retry.
-# download_poll_interval_sec = 60
-# # Max pushed GIDs to remember per subscription (default: 500)
-# pushed_cap = 500

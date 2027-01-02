@@ -18,6 +18,11 @@ impl BotHandler {
         user_id: Option<UserId>,
         args_str: String,
     ) -> ResponseResult<()> {
+        let Some(pixiv_client) = &self.pixiv_client else {
+            bot.send_message(chat_id, "Pixiv 功能未启用").await?;
+            return Ok(());
+        };
+
         if let Err(e) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
             warn!("Failed to set chat action for chat {}: {:#}", chat_id, e);
         }
@@ -76,7 +81,7 @@ impl BotHandler {
                 }
             };
 
-            let author_name = match self.pixiv_client.get_user_detail(author_id).await {
+            let author_name = match pixiv_client.get_user_detail(author_id).await {
                 Ok(user) => user.name,
                 Err(e) => {
                     error!("Failed to get user detail for {}: {:#}", author_id, e);

@@ -1,8 +1,20 @@
+pub mod delivery;
+pub mod legacy_v0;
+pub mod migrate_cli;
+
+#[cfg(test)]
+mod tests;
+
+pub use delivery::{MultiDelivery, SingleDelivery};
+
 use anyhow::{Context, Result};
 use booru_client::{BooruEngineType, BypassConfig};
+use delivery::deserialize_non_empty_delivery;
 use eh_client::EhCookies;
 use media_publish::ImageUploadConfig;
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -21,9 +33,12 @@ impl BotMode {
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
     pub telegram: TelegramConfig,
+    #[serde(default)]
     pub pixiv: PixivConfig,
     pub database: DatabaseConfig,
+    #[serde(default)]
     pub logging: LoggingConfig,
+    #[serde(default)]
     pub scheduler: SchedulerConfig,
     #[serde(default)]
     pub content: ContentConfig,
@@ -48,6 +63,15 @@ pub struct TelegraphConfig {
     pub auto_create_account: bool,
 }
 
+impl TelegraphConfig {
+    pub fn access_token(&self) -> Option<&str> {
+        self.access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct TelegramConfig {
     pub bot_token: String,
@@ -55,9 +79,7 @@ pub struct TelegramConfig {
     #[serde(default)]
     pub bot_mode: BotMode,
     pub api_url: Option<String>,
-    /// Whether to require @mention to respond in group chats (default: true)
-    /// When true, the bot only responds to messages in groups when @mentioned or replied to
-    /// When false, the bot responds to all messages in groups without requiring @mention
+    /// Whether to require @mention to respond in group chats (default: true).
     #[serde(default = "default_require_mention_in_group")]
     pub require_mention_in_group: bool,
 }
@@ -67,99 +89,223 @@ fn default_require_mention_in_group() -> bool {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct PixivConfig {
-    pub refresh_token: String,
-}
-
-#[derive(Debug, Deserialize, Clone)]
 pub struct DatabaseConfig {
     pub url: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct LoggingConfig {
+    #[serde(default = "default_logging_level")]
     pub level: String,
+    #[serde(default = "default_logging_dir")]
     pub dir: String,
+}
+
+fn default_logging_level() -> String {
+    "info".to_string()
+}
+
+fn default_logging_dir() -> String {
+    "data/logs".to_string()
 }
 
 impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
-            level: "info".to_string(),
-            dir: "data/logs".to_string(),
+            level: default_logging_level(),
+            dir: default_logging_dir(),
         }
     }
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct SchedulerConfig {
-    /// Tick interval in seconds (how often to check for pending tasks)
+    /// Tick interval in seconds (how often to check for pending tasks).
     #[serde(default = "default_tick_interval_sec")]
     pub tick_interval_sec: u64,
-    /// Minimum random interval in seconds between task executions (default: 2 hours)
-    #[serde(default = "default_min_task_interval_sec")]
-    pub min_task_interval_sec: u64,
-    /// Maximum random interval in seconds between task executions (default: 3 hours)
-    #[serde(default = "default_max_task_interval_sec")]
-    pub max_task_interval_sec: u64,
-    /// Cache retention period in days (default: 7 days)
-    #[serde(default = "default_cache_retention_days")]
-    pub cache_retention_days: u64,
-    /// Cache directory path (default: "data/cache")
+    /// Cache directory path (default: "data/cache").
     #[serde(default = "default_cache_dir")]
     pub cache_dir: String,
-    /// Maximum retry count for failed pushes (default: 3, <=0 means no retry)
+    /// Cache retention period in days (default: 7 days).
+    #[serde(default = "default_cache_retention_days")]
+    pub cache_retention_days: u64,
+    /// Maximum retry count for failed pushes (default: 3, <=0 means no retry).
     #[serde(default = "default_max_retry_count")]
     pub max_retry_count: i32,
-    /// Ranking task execution time in HH:MM format (default: "19:00")
-    #[serde(default = "default_ranking_execution_time")]
-    pub ranking_execution_time: String,
-    /// Shared observation window for Pixiv tag rankings, in days (default: 7).
-    #[serde(default = "default_pixiv_tag_window_days")]
-    pub pixiv_tag_window_days: u16,
-    #[serde(default = "default_pixiv_tag_scan_target_hours")]
-    pub pixiv_tag_scan_target_hours: u16,
-    #[serde(default = "default_pixiv_tag_scan_pages")]
-    pub pixiv_tag_scan_pages: u32,
-    #[serde(default = "default_pixiv_tag_scan_min_interval_minutes")]
-    pub pixiv_tag_scan_min_interval_minutes: u16,
-    #[serde(default = "default_pixiv_tag_scan_max_interval_minutes")]
-    pub pixiv_tag_scan_max_interval_minutes: u16,
-    /// Author name update time in HH:MM format (default: "21:00")
-    /// Updates author names daily to sync with Pixiv profile changes
-    #[serde(default = "default_author_name_update_time")]
-    pub author_name_update_time: String,
-    /// Extra retry attempts per collection export batch (defaults to `ehentai.max_retry_count`).
-    #[serde(default)]
-    pub collection_max_retry_count: Option<u8>,
+    /// Extra retry attempts per export / async publish batch (default: 10, 0 disables retries).
+    #[serde(default = "default_export_max_retry_count")]
+    pub export_max_retry_count: u8,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            tick_interval_sec: default_tick_interval_sec(),
+            cache_dir: default_cache_dir(),
+            cache_retention_days: default_cache_retention_days(),
+            max_retry_count: default_max_retry_count(),
+            export_max_retry_count: default_export_max_retry_count(),
+        }
+    }
 }
 
 fn default_tick_interval_sec() -> u64 {
     30
 }
 
-fn default_min_task_interval_sec() -> u64 {
-    2 * 60 * 60 // 120 minutes
-}
-
-fn default_max_task_interval_sec() -> u64 {
-    3 * 60 * 60 // 180 minutes
+fn default_cache_dir() -> String {
+    "data/cache".to_string()
 }
 
 fn default_cache_retention_days() -> u64 {
-    7 // 7 days
-}
-
-fn default_cache_dir() -> String {
-    "data/cache".to_string()
+    7
 }
 
 fn default_max_retry_count() -> i32 {
     3
 }
 
-fn default_ranking_execution_time() -> String {
+fn default_export_max_retry_count() -> u8 {
+    10
+}
+
+/// Preview image size option for Pixiv photo/album delivery.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageSize {
+    Original,
+    #[default]
+    Large,
+    Medium,
+    #[serde(alias = "squaremedium")]
+    SquareMedium,
+}
+
+impl ImageSize {
+    /// Convert to pixiv_client::ImageSize.
+    pub fn to_pixiv_image_size(self) -> pixiv_client::ImageSize {
+        match self {
+            ImageSize::Original => pixiv_client::ImageSize::Original,
+            ImageSize::Large => pixiv_client::ImageSize::Large,
+            ImageSize::Medium => pixiv_client::ImageSize::Medium,
+            ImageSize::SquareMedium => pixiv_client::ImageSize::SquareMedium,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ContentConfig {
+    #[serde(default = "default_sensitive_tags")]
+    pub sensitive_tags: Vec<String>,
+}
+
+fn default_sensitive_tags() -> Vec<String> {
+    vec!["R-18".to_string(), "R-18G".to_string(), "NSFW".to_string()]
+}
+
+impl Default for ContentConfig {
+    fn default() -> Self {
+        Self {
+            sensitive_tags: default_sensitive_tags(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct PixivConfig {
+    #[serde(default = "default_pixiv_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub image_size: ImageSize,
+    #[serde(
+        default = "default_pixiv_single",
+        deserialize_with = "deserialize_non_empty_delivery"
+    )]
+    pub default_single: Vec<SingleDelivery>,
+    #[serde(
+        default = "default_pixiv_multi",
+        deserialize_with = "deserialize_non_empty_delivery"
+    )]
+    pub default_multi: Vec<MultiDelivery>,
+    #[serde(default = "default_pixiv_min_interval_sec")]
+    pub min_interval_sec: u64,
+    #[serde(default = "default_pixiv_max_interval_sec")]
+    pub max_interval_sec: u64,
+    #[serde(default = "default_pixiv_ranking_execution_time")]
+    pub ranking_execution_time: String,
+    #[serde(default = "default_pixiv_author_name_update_time")]
+    pub author_name_update_time: String,
+    #[serde(default = "default_pixiv_tag_window_days")]
+    pub tag_window_days: u16,
+    #[serde(default = "default_pixiv_tag_scan_target_hours")]
+    pub tag_scan_target_hours: u16,
+    #[serde(default = "default_pixiv_tag_scan_pages")]
+    pub tag_scan_pages: u32,
+    #[serde(default = "default_pixiv_tag_scan_min_interval_minutes")]
+    pub tag_scan_min_interval_minutes: u16,
+    #[serde(default = "default_pixiv_tag_scan_max_interval_minutes")]
+    pub tag_scan_max_interval_minutes: u16,
+}
+
+impl Default for PixivConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_pixiv_enabled(),
+            refresh_token: None,
+            image_size: ImageSize::default(),
+            default_single: default_pixiv_single(),
+            default_multi: default_pixiv_multi(),
+            min_interval_sec: default_pixiv_min_interval_sec(),
+            max_interval_sec: default_pixiv_max_interval_sec(),
+            ranking_execution_time: default_pixiv_ranking_execution_time(),
+            author_name_update_time: default_pixiv_author_name_update_time(),
+            tag_window_days: default_pixiv_tag_window_days(),
+            tag_scan_target_hours: default_pixiv_tag_scan_target_hours(),
+            tag_scan_pages: default_pixiv_tag_scan_pages(),
+            tag_scan_min_interval_minutes: default_pixiv_tag_scan_min_interval_minutes(),
+            tag_scan_max_interval_minutes: default_pixiv_tag_scan_max_interval_minutes(),
+        }
+    }
+}
+
+impl PixivConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+            && self
+                .refresh_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+fn default_pixiv_enabled() -> bool {
+    true
+}
+
+fn default_pixiv_single() -> Vec<SingleDelivery> {
+    vec![SingleDelivery::Photo]
+}
+
+fn default_pixiv_multi() -> Vec<MultiDelivery> {
+    vec![MultiDelivery::Album]
+}
+
+fn default_pixiv_min_interval_sec() -> u64 {
+    2 * 60 * 60
+}
+
+fn default_pixiv_max_interval_sec() -> u64 {
+    3 * 60 * 60
+}
+
+fn default_pixiv_ranking_execution_time() -> String {
     "19:00".to_string()
+}
+
+fn default_pixiv_author_name_update_time() -> String {
+    "21:00".to_string()
 }
 
 fn default_pixiv_tag_window_days() -> u16 {
@@ -182,75 +328,13 @@ fn default_pixiv_tag_scan_max_interval_minutes() -> u16 {
     24 * 60
 }
 
-fn default_author_name_update_time() -> String {
-    "21:00".to_string()
-}
-
-/// 图片尺寸选项
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageSize {
-    /// 原图 (最高质量)
-    Original,
-    /// 大图 (推荐，平衡质量和大小)
-    #[default]
-    Large,
-    /// 中图
-    Medium,
-    /// 正方形缩略图
-    SquareMedium,
-}
-
-impl ImageSize {
-    /// Convert to pixiv_client::ImageSize
-    pub fn to_pixiv_image_size(self) -> pixiv_client::ImageSize {
-        match self {
-            ImageSize::Original => pixiv_client::ImageSize::Original,
-            ImageSize::Large => pixiv_client::ImageSize::Large,
-            ImageSize::Medium => pixiv_client::ImageSize::Medium,
-            ImageSize::SquareMedium => pixiv_client::ImageSize::SquareMedium,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Clone)]
-pub struct ContentConfig {
-    #[serde(default)]
-    pub sensitive_tags: Vec<String>,
-    /// 推送图片时使用的默认尺寸 (original, large, medium, square_medium)
-    /// 默认: large (平衡质量和大小)
-    /// 注意: 下载功能永远使用原图
-    #[serde(default)]
-    pub image_size: ImageSize,
-    /// 下载时发送原图的阈值 (1-10)
-    /// 图片总数不超过此值时逐张发送原图，超过时打包为 ZIP
-    /// 默认: 1
-    #[serde(default = "default_download_original_threshold")]
-    pub download_original_threshold: u8,
-}
-
-fn default_download_original_threshold() -> u8 {
-    1
-}
-
-impl Default for ContentConfig {
-    fn default() -> Self {
-        Self {
-            sensitive_tags: vec!["R-18".to_string(), "R-18G".to_string(), "NSFW".to_string()],
-            image_size: ImageSize::default(),
-            download_original_threshold: default_download_original_threshold(),
-        }
-    }
-}
-
-impl ContentConfig {
-    pub fn download_threshold(&self) -> u8 {
-        self.download_original_threshold.clamp(1, 10)
-    }
-}
-
 #[derive(Debug, Deserialize, Clone)]
 pub struct BooruConfig {
+    #[serde(
+        default = "default_booru_single",
+        deserialize_with = "deserialize_non_empty_delivery"
+    )]
+    pub default_single: Vec<SingleDelivery>,
     #[serde(default)]
     pub sites: Vec<BooruSiteConfig>,
     #[serde(default = "default_grace_window_hours")]
@@ -266,6 +350,7 @@ pub struct BooruConfig {
 impl Default for BooruConfig {
     fn default() -> Self {
         Self {
+            default_single: default_booru_single(),
             sites: Vec::new(),
             grace_window_hours: default_grace_window_hours(),
             ranking_top_n: default_ranking_top_n(),
@@ -273,6 +358,10 @@ impl Default for BooruConfig {
             hot_posts_cap: default_hot_posts_cap(),
         }
     }
+}
+
+fn default_booru_single() -> Vec<SingleDelivery> {
+    vec![SingleDelivery::Photo]
 }
 
 fn default_grace_window_hours() -> u64 {
@@ -359,19 +448,12 @@ fn default_booru_page_limit() -> u32 {
 
 // ── E-Hentai / ExHentai config ──────────────────────────────────────────
 
-/// Configuration for e-hentai/exhentai subscription feature.
-///
-/// EH is enabled by default. Set `enabled = false` to explicitly disable.
-/// Uncomment `[ehentai]` to customize site, credentials, and resolutions.
-/// For e-hentai, no auth cookies are required (public galleries).
-/// For exhentai, `ipb_member_id`, `ipb_pass_hash`, and `igneous` are all required.
 #[derive(Debug, Deserialize, Clone)]
 pub struct EhentaiConfig {
     /// Whether the E-Hentai / ExHentai feature is enabled (default: true).
-    /// Set to `false` to explicitly disable EH regardless of site configuration.
     #[serde(default = "default_eh_enabled")]
     pub enabled: bool,
-    /// "e-hentai" or "exhentai" (default: "e-hentai")
+    /// "e-hentai" or "exhentai" (default: "e-hentai").
     #[serde(default = "default_eh_site")]
     pub site: String,
     #[serde(default)]
@@ -381,35 +463,33 @@ pub struct EhentaiConfig {
     #[serde(default)]
     pub igneous: Option<String>,
     /// Resolution for subscription downloads: `780x`, `980x`, `1280x`, or `original`.
-    /// Unavailable resamples fall back to the original under the GP and size limits.
-    /// Donor resolutions require a separate H@H Downloader and are rejected. Default: `1280x`.
     #[serde(
         default = "default_eh_subscription_resolution",
         deserialize_with = "deserialize_eh_archive_resolution"
     )]
     pub subscription_resolution: String,
-    /// Resolution for /edl direct downloads: `780x`, `980x`, `1280x`, or `original`.
-    /// Unavailable resamples fall back to the original under the GP and size limits.
-    /// Donor resolutions require a separate H@H Downloader and are rejected. Default: `1280x`.
+    /// Resolution for direct downloads: `780x`, `980x`, `1280x`, or `original`.
     #[serde(
         default = "default_eh_download_resolution",
         deserialize_with = "deserialize_eh_archive_resolution"
     )]
     pub download_resolution: String,
-    /// Whether subscription updates send the archive ZIP (default: true).
-    #[serde(default = "default_eh_send_archive")]
-    pub send_archive: bool,
-    /// Whether subscription updates upload to Telegraph (default: false).
-    #[serde(default)]
-    pub upload_telegraph: bool,
+    /// Default delivery modes for single-page galleries (default: `["photo"]`).
+    #[serde(
+        default = "default_eh_single",
+        deserialize_with = "deserialize_non_empty_delivery"
+    )]
+    pub default_single: Vec<SingleDelivery>,
+    /// Default delivery modes for multi-page galleries (default: `["zip"]`).
+    #[serde(
+        default = "default_eh_multi",
+        deserialize_with = "deserialize_non_empty_delivery"
+    )]
+    pub default_multi: Vec<MultiDelivery>,
     #[serde(default = "default_eh_min_interval_sec")]
     pub min_interval_sec: u64,
     #[serde(default = "default_eh_max_interval_sec")]
     pub max_interval_sec: u64,
-    /// Telegraph access token for creating Telegraph pages.
-    /// Required for Telegraph page creation. Image hosting uses `[image_upload]`.
-    #[serde(default)]
-    pub telegraph_access_token: Option<String>,
     #[serde(default = "default_eh_max_push_per_tick")]
     pub max_push_per_tick: usize,
     #[serde(default = "default_eh_max_retry_count")]
@@ -420,32 +500,16 @@ pub struct EhentaiConfig {
     pub download_rate_limit_gb: u64,
     #[serde(default = "default_eh_download_rate_window_hours")]
     pub download_rate_window_hours: u64,
-    /// Maximum selected EH archive estimate allowed for logged-in downloads, in MiB.
-    /// The archiver page supplies this estimate before the GP-spending POST.
-    /// Oversized archives fail permanently without download retries.
-    /// `0` disables this per-gallery archive gate.
     #[serde(default = "default_eh_max_archive_size_mb")]
     pub max_archive_size_mb: u64,
-    /// Maximum GP cost allowed for a single archive download. Numeric costs above
-    /// this threshold permanently fail the queue entry. `0` (default) permits only
-    /// `Gp(0)`, Free, and Unlocked. Insufficient Funds / N/A / Unknown, rolling GP
-    /// budget exhaustion, and byte-rate limits defer regardless of this setting.
     #[serde(default = "default_eh_max_archive_gp_cost")]
     pub max_archive_gp_cost: u64,
-    /// Maximum total GP that can be spent on archive downloads within the rolling
-    /// window configured by `gp_rate_window_hours`. `0` (default) means no daily
-    /// GP budget beyond the per-archive `max_archive_gp_cost` check.
     #[serde(default = "default_eh_gp_rate_limit")]
     pub gp_rate_limit: u64,
-    /// Rolling window length (in hours) for the `gp_rate_limit` GP budget.
-    /// Default: 24 (one day).
     #[serde(default = "default_eh_gp_rate_window_hours")]
     pub gp_rate_window_hours: u64,
-    /// Idle wait between EH worker polls; ready jobs continue immediately.
     #[serde(default = "default_eh_download_poll_interval_sec")]
     pub download_poll_interval_sec: u64,
-    /// Maximum active HTTP Range requests used by one authenticated EH archive.
-    /// This does not change queue-entry concurrency.
     #[serde(
         default = "default_eh_archive_download_concurrency",
         deserialize_with = "deserialize_nonzero_usize"
@@ -459,12 +523,8 @@ pub struct EhentaiConfig {
     pub background_download_max_attempts: u8,
     #[serde(default = "default_eh_pushed_cap")]
     pub pushed_cap: usize,
-    /// Maximum concurrent Telegram delivery futures. Bot throttling remains the
-    /// sole Telegram rate-limit authority.
     #[serde(default = "default_eh_publish_concurrency")]
     pub publish_concurrency: usize,
-    /// Deadline for an entire delivery, including chat-lock and Telegram waits.
-    /// Clamped to 1..=86400 seconds at runtime; abandoned claims use the same age.
     #[serde(default = "default_eh_publish_timeout_sec")]
     pub publish_timeout_sec: u64,
 }
@@ -479,11 +539,10 @@ impl Default for EhentaiConfig {
             igneous: None,
             subscription_resolution: default_eh_subscription_resolution(),
             download_resolution: default_eh_download_resolution(),
-            send_archive: default_eh_send_archive(),
-            upload_telegraph: false,
+            default_single: default_eh_single(),
+            default_multi: default_eh_multi(),
             min_interval_sec: default_eh_min_interval_sec(),
             max_interval_sec: default_eh_max_interval_sec(),
-            telegraph_access_token: None,
             max_push_per_tick: default_eh_max_push_per_tick(),
             max_retry_count: default_eh_max_retry_count(),
             scan_window_hours: default_eh_scan_window_hours(),
@@ -526,14 +585,22 @@ impl EhentaiConfig {
         self.enabled && matches!(self.site.as_str(), "exhentai" | "e-hentai")
     }
 
+    /// Whether default multi-page delivery includes ZIP archive sending.
+    pub fn default_sends_archive(&self) -> bool {
+        self.default_multi.contains(&MultiDelivery::Zip)
+    }
+
+    /// Whether default multi-page delivery includes Telegraph publishing.
+    pub fn default_uploads_telegraph(&self) -> bool {
+        self.default_multi.contains(&MultiDelivery::Telegraph)
+    }
+
     /// Download rate limit in bytes.
     pub fn download_rate_limit_bytes(&self) -> u64 {
         self.download_rate_limit_gb * 1024 * 1024 * 1024
     }
 
     /// Maximum selected EH archive estimate in bytes, or `None` when the gate is disabled.
-    ///
-    /// `max_archive_size_mb = 0` disables the selected archive-size gate.
     pub fn max_archive_size_bytes(&self) -> Option<u64> {
         if self.max_archive_size_mb == 0 {
             None
@@ -542,14 +609,7 @@ impl EhentaiConfig {
         }
     }
 
-    /// Returns true if a download with the given GP cost is allowed by the
-    /// per-archive `max_archive_gp_cost` setting.
-    ///
-    /// - Free / Unlocked: always allowed (no GP spent).
-    /// - `Gp(n)`: allowed iff `n <= max_archive_gp_cost`, including `Gp(0)`
-    ///   when the configured limit is zero.
-    /// - Insufficient / Unavailable / Unknown: never allowed by the numeric
-    ///   policy; callers defer them as temporary states.
+    /// Returns true if a download with the given GP cost is allowed by `max_archive_gp_cost`.
     pub fn allows_archive_gp_cost(&self, cost: &eh_client::parser::DownloadCost) -> bool {
         use eh_client::parser::DownloadCost;
         match cost {
@@ -559,14 +619,12 @@ impl EhentaiConfig {
         }
     }
 
-    /// Rolling GP rate window in hours, clamped to a minimum of 1 to avoid
-    /// divide-by-zero and meaningless zero-length windows.
+    /// Rolling GP rate window in hours, clamped to a minimum of 1.
     pub fn gp_rate_window_hours_clamped(&self) -> u64 {
         self.gp_rate_window_hours.max(1)
     }
 
     /// Concurrent Telegram delivery futures, bounded to the supported range.
-    /// The `Throttle<Bot>` adaptor remains the Telegram rate-limit authority.
     pub fn publish_concurrency_clamped(&self) -> usize {
         self.publish_concurrency.clamp(1, 10)
     }
@@ -588,6 +646,14 @@ fn default_eh_download_resolution() -> String {
     "1280x".to_string()
 }
 
+fn default_eh_single() -> Vec<SingleDelivery> {
+    vec![SingleDelivery::Photo]
+}
+
+fn default_eh_multi() -> Vec<MultiDelivery> {
+    vec![MultiDelivery::Zip]
+}
+
 fn deserialize_eh_archive_resolution<'de, D>(
     deserializer: D,
 ) -> std::result::Result<String, D::Error>
@@ -598,10 +664,6 @@ where
     eh_client::client::validate_archive_resolution(&resolution)
         .map_err(serde::de::Error::custom)?;
     Ok(resolution)
-}
-
-fn default_eh_send_archive() -> bool {
-    true
 }
 
 fn default_eh_min_interval_sec() -> u64 {
@@ -691,51 +753,151 @@ fn default_eh_publish_concurrency() -> usize {
     2
 }
 
-impl Config {
-    pub fn load() -> Result<Self> {
-        let builder = config::Config::builder()
-            .add_source(config::File::with_name("config.toml").required(false))
-            .add_source(config::Environment::with_prefix("PIX").separator("__"));
+#[derive(Debug, Clone)]
+struct MapSource(config::Map<String, config::Value>);
 
-        let config: Self = builder
+impl config::Source for MapSource {
+    fn clone_into_box(&self) -> Box<dyn config::Source + Send + Sync> {
+        Box::new(self.clone())
+    }
+
+    fn collect(
+        &self,
+    ) -> std::result::Result<config::Map<String, config::Value>, config::ConfigError> {
+        Ok(self.0.clone())
+    }
+}
+
+const ENV_LIST_KEYS: &[&str] = &[
+    "pixiv.default_single",
+    "pixiv.default_multi",
+    "booru.default_single",
+    "ehentai.default_single",
+    "ehentai.default_multi",
+    "content.sensitive_tags",
+];
+
+fn normalize_env_list_keys(env_map: &mut config::Map<String, config::Value>) {
+    for &key in ENV_LIST_KEYS {
+        let Some(val) = env_map.get_mut(key) else {
+            continue;
+        };
+        let config::ValueKind::String(raw) = &val.kind else {
+            continue;
+        };
+        let origin = val.origin().map(ToOwned::to_owned);
+        let items = if raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            raw.split(',')
+                .map(|part| {
+                    config::Value::new(
+                        origin.as_ref(),
+                        config::ValueKind::String(part.trim().to_string()),
+                    )
+                })
+                .collect()
+        };
+        *val = config::Value::new(origin.as_ref(), config::ValueKind::Array(items));
+    }
+}
+
+impl Config {
+    pub fn load() -> Result<(Self, Vec<String>)> {
+        Self::load_from(Some(Path::new("config.toml")), None)
+    }
+
+    pub(crate) fn load_from(
+        file_path: Option<&Path>,
+        env_override: Option<HashMap<String, String>>,
+    ) -> Result<(Self, Vec<String>)> {
+        use config::Source;
+
+        let mut builder = config::Config::builder();
+        if let Some(path) = file_path {
+            builder = builder.add_source(config::File::from(path).required(false));
+        }
+        let mut env_map = config::Environment::with_prefix("PIX")
+            .separator("__")
+            .source(env_override)
+            .collect()
+            .context("Failed to collect PIX__* environment variables")?;
+        normalize_env_list_keys(&mut env_map);
+        builder = builder.add_source(MapSource(env_map));
+
+        let raw = builder.build().context("Failed to build configuration")?;
+        let mut root = raw
+            .cache
+            .into_table()
+            .context("Configuration root must be a table")?;
+
+        let warnings = legacy_v0::translate_config_map(&mut root)?;
+
+        let config: Self = config::Config::builder()
+            .add_source(MapSource(root))
             .build()
-            .context("Failed to build configuration")?
+            .context("Failed to rebuild translated configuration")?
             .try_deserialize()
             .context("Failed to deserialize configuration")?;
+
+        config.validate()?;
+        Ok((config, warnings))
+    }
+
+    fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            config.scheduler.pixiv_tag_window_days > 0,
-            "scheduler.pixiv_tag_window_days must be positive"
+            !self.pixiv.default_single.is_empty(),
+            "pixiv.default_single must not be empty"
         );
         anyhow::ensure!(
-            config.scheduler.pixiv_tag_scan_target_hours > 0
-                && config.scheduler.pixiv_tag_scan_pages > 0
-                && config.scheduler.pixiv_tag_scan_min_interval_minutes > 0
-                && config.scheduler.pixiv_tag_scan_max_interval_minutes
-                    >= config.scheduler.pixiv_tag_scan_min_interval_minutes,
+            !self.pixiv.default_multi.is_empty(),
+            "pixiv.default_multi must not be empty"
+        );
+        anyhow::ensure!(
+            self.pixiv.tag_window_days > 0,
+            "pixiv.tag_window_days must be positive"
+        );
+        anyhow::ensure!(
+            self.pixiv.tag_scan_target_hours > 0
+                && self.pixiv.tag_scan_pages > 0
+                && self.pixiv.tag_scan_min_interval_minutes > 0
+                && self.pixiv.tag_scan_max_interval_minutes
+                    >= self.pixiv.tag_scan_min_interval_minutes,
             "Pixiv tag scan target, page budget and minimum interval must be positive; maximum interval must be >= minimum"
         );
-        Ok(config)
-    }
 
-    pub fn telegraph_access_token(&self) -> Option<&str> {
-        self.telegraph
-            .access_token
-            .as_deref()
-            .or(self.ehentai.telegraph_access_token.as_deref())
-    }
+        anyhow::ensure!(
+            !self.booru.default_single.is_empty(),
+            "booru.default_single must not be empty"
+        );
+        let mut seen_sites = HashSet::new();
+        for site in &self.booru.sites {
+            anyhow::ensure!(!site.name.is_empty(), "booru site name must not be empty");
+            anyhow::ensure!(
+                !site
+                    .name
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, ':' | '=')),
+                "booru site name '{}' must not contain whitespace, ':', or '='",
+                site.name
+            );
+            anyhow::ensure!(
+                seen_sites.insert(site.name.to_lowercase()),
+                "duplicate booru site name '{}' (case-insensitive)",
+                site.name
+            );
+        }
 
-    pub fn uses_legacy_eh_telegraph_token(&self) -> bool {
-        self.telegraph.access_token.is_none() && self.ehentai.telegraph_access_token.is_some()
-    }
+        anyhow::ensure!(
+            !self.ehentai.default_single.is_empty(),
+            "ehentai.default_single must not be empty"
+        );
+        anyhow::ensure!(
+            !self.ehentai.default_multi.is_empty(),
+            "ehentai.default_multi must not be empty"
+        );
 
-    pub fn should_auto_create_telegraph_account(&self) -> bool {
-        self.telegraph.auto_create_account || self.ehentai.upload_telegraph
-    }
-
-    pub fn collection_max_retry_count(&self) -> u8 {
-        self.scheduler
-            .collection_max_retry_count
-            .unwrap_or(self.ehentai.max_retry_count)
+        Ok(())
     }
 
     pub fn log_level(&self) -> tracing::Level {

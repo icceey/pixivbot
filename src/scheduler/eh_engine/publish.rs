@@ -88,7 +88,7 @@ impl EhPublishWorker {
             while tasks.len() < concurrency && !no_more_claims {
                 match self
                     .repo
-                    .get_next_eh_delivery_for_publish(self.config.send_archive)
+                    .get_next_eh_delivery_for_publish(self.config.default_sends_archive())
                     .await
                 {
                     Ok(Some(claim)) => {
@@ -159,17 +159,20 @@ impl EhPublishWorker {
                 let _chat_guard = EH_CHAT_LOCKS.lock_chat(delivery.chat_id).await;
                 match self
                     .repo
-                    .get_eh_delivery_publish_claim(&delivery, self.config.send_archive)
+                    .get_eh_delivery_publish_claim(&delivery, self.config.default_sends_archive())
                     .await
                 {
                     Ok(Some(claim)) => {
-                        let delivered = (!self.config.send_archive
+                        let delivered = (!self.config.default_sends_archive()
                             || claim.delivery.archive_sent_at.is_some())
                             && (!claim.delivery.telegraph
                                 || claim.delivery.telegraph_sent_at.is_some());
                         let recovery = if delivered {
                             self.repo
-                                .mark_eh_delivery_done(&claim.delivery, self.config.send_archive)
+                                .mark_eh_delivery_done(
+                                    &claim.delivery,
+                                    self.config.default_sends_archive(),
+                                )
                                 .await
                                 .map(|_| ())
                         } else {
@@ -206,14 +209,18 @@ impl EhPublishWorker {
         let _chat_guard = EH_CHAT_LOCKS.lock_chat(claim.delivery.chat_id).await;
         let Some(EhDeliveryClaim { delivery, job }) = self
             .repo
-            .get_eh_delivery_publish_claim(&claim.delivery, self.config.send_archive)
+            .get_eh_delivery_publish_claim(&claim.delivery, self.config.default_sends_archive())
             .await?
         else {
             return Ok(());
         };
         if !self
             .repo
-            .eh_delivery_is_active(delivery.id, STATUS_PUBLISHING, self.config.send_archive)
+            .eh_delivery_is_active(
+                delivery.id,
+                STATUS_PUBLISHING,
+                self.config.default_sends_archive(),
+            )
             .await?
         {
             info!(
@@ -222,7 +229,7 @@ impl EhPublishWorker {
             );
             return Ok(());
         }
-        if !self.config.send_archive
+        if !self.config.default_sends_archive()
             && !delivery.telegraph
             && delivery.archive_sent_at.is_none()
             && delivery.telegraph_sent_at.is_none()
@@ -232,7 +239,7 @@ impl EhPublishWorker {
                     &delivery,
                     "No configured EH delivery publish surface",
                     0,
-                    self.config.send_archive,
+                    self.config.default_sends_archive(),
                 )
                 .await?;
             return Ok(());
@@ -254,7 +261,8 @@ impl EhPublishWorker {
             return Ok(());
         }
 
-        let archive_required = self.config.send_archive && delivery.archive_sent_at.is_none();
+        let archive_required =
+            self.config.default_sends_archive() && delivery.archive_sent_at.is_none();
         let telegraph_required = delivery.telegraph && delivery.telegraph_sent_at.is_none();
         if telegraph_required
             && (job.telegraph_status != TELEGRAPH_STATUS_READY || job.telegraph_url.is_none())
@@ -341,7 +349,7 @@ impl EhPublishWorker {
         }
 
         self.repo
-            .mark_eh_delivery_done(&delivery, self.config.send_archive)
+            .mark_eh_delivery_done(&delivery, self.config.default_sends_archive())
             .await?;
         info!(
             "Published shared EH gallery gid={} job={} to chat {}",
@@ -408,7 +416,7 @@ impl EhPublishWorker {
                 delivery,
                 &format!("{:#}", error),
                 self.config.max_retry_count,
-                self.config.send_archive,
+                self.config.default_sends_archive(),
             )
             .await?;
         if terminal {

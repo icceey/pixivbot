@@ -241,7 +241,8 @@ impl EhEngine {
 
     fn telegraph_default(&self, sub_filter: Option<&EhFilter>) -> bool {
         self.telegraph_available
-            && (self.config.upload_telegraph || sub_filter.map(|f| f.telegraph).unwrap_or(false))
+            && (self.config.default_uploads_telegraph()
+                || sub_filter.map(|f| f.telegraph).unwrap_or(false))
     }
 
     pub(super) async fn drain_pending_backlog(
@@ -289,7 +290,7 @@ impl EhEngine {
                     telegraph_default,
                     &variant,
                     pending.fingerprint.as_deref(),
-                    self.config.send_archive,
+                    self.config.default_sends_archive(),
                 )
                 .await
             {
@@ -298,7 +299,10 @@ impl EhEngine {
                 Err(e) => {
                     if !self.repo.subscription_exists(sub.id).await? {
                         self.repo
-                            .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                            .cancel_eh_subscription_queue_entries(
+                                sub.id,
+                                self.config.default_sends_archive(),
+                            )
                             .await?;
                         info!(
                             "Skipping pending EH gallery {} for removed subscription {}",
@@ -325,7 +329,10 @@ impl EhEngine {
             };
             if !self.repo.subscription_exists(sub.id).await? {
                 self.repo
-                    .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                    .cancel_eh_subscription_queue_entries(
+                        sub.id,
+                        self.config.default_sends_archive(),
+                    )
                     .await?;
                 info!(
                     "Removed pending EH gallery {} owner for deleted subscription {}",
@@ -347,7 +354,7 @@ impl EhEngine {
         state.trim_pushed(self.config.pushed_cap);
         if !self.repo.subscription_exists(sub.id).await? {
             self.repo
-                .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                .cancel_eh_subscription_queue_entries(sub.id, self.config.default_sends_archive())
                 .await?;
             return Ok((sub.clone(), state, 0));
         }
@@ -441,7 +448,7 @@ impl EhEngine {
                     telegraph_default,
                     &variant,
                     gallery.fingerprint.as_deref(),
-                    self.config.send_archive,
+                    self.config.default_sends_archive(),
                 )
                 .await
             {
@@ -450,7 +457,10 @@ impl EhEngine {
                 Err(e) => {
                     if !self.repo.subscription_exists(sub.id).await? {
                         self.repo
-                            .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                            .cancel_eh_subscription_queue_entries(
+                                sub.id,
+                                self.config.default_sends_archive(),
+                            )
                             .await?;
                         info!(
                             "Skipping EH gallery {} for removed subscription {}",
@@ -476,7 +486,10 @@ impl EhEngine {
             };
             if !self.repo.subscription_exists(sub.id).await? {
                 self.repo
-                    .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                    .cancel_eh_subscription_queue_entries(
+                        sub.id,
+                        self.config.default_sends_archive(),
+                    )
                     .await?;
                 info!(
                     "Removed EH gallery {} owner for deleted subscription {}",
@@ -503,7 +516,7 @@ impl EhEngine {
         state.trim_pushed(self.config.pushed_cap);
         if !self.repo.subscription_exists(sub.id).await? {
             self.repo
-                .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                .cancel_eh_subscription_queue_entries(sub.id, self.config.default_sends_archive())
                 .await?;
             return Ok(());
         }

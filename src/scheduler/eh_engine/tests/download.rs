@@ -64,7 +64,7 @@ async fn two_chats_share_one_download_purchase_artifact_and_completion() {
 
         let mut config = make_config();
         config.max_archive_gp_cost = 218;
-        config.send_archive = true;
+        config.default_multi = vec![MultiDelivery::Zip, MultiDelivery::Telegraph];
         config.background_download_enabled = background;
         config.background_download_concurrency = 2;
         let queue = if background {
@@ -255,7 +255,7 @@ async fn test_download_worker_failure_schedules_retry() {
 
     let mut config = make_config();
     config.background_download_enabled = false;
-    config.send_archive = false;
+    config.default_multi = vec![MultiDelivery::Telegraph];
     let worker = EhDownloadWorker::new(
         Arc::clone(&repo),
         make_eh_client(&eh_server),

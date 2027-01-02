@@ -17,6 +17,11 @@ impl BotHandler {
         user_id: Option<UserId>,
         args_str: String,
     ) -> ResponseResult<()> {
+        if self.pixiv_client.is_none() {
+            bot.send_message(chat_id, "Pixiv 功能未启用").await?;
+            return Ok(());
+        }
+
         if let Err(e) = bot.send_chat_action(chat_id, ChatAction::Typing).await {
             warn!("Failed to set chat action for chat {}: {:#}", chat_id, e);
         }

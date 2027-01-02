@@ -16,13 +16,12 @@ use tracing::{error, info};
 
 pub struct BotHandlerConfig {
     pub repo: Arc<Repo>,
-    pub pixiv_client: PixivClient,
+    pub pixiv_client: Option<PixivClient>,
     pub notifier: Notifier,
     pub default_sensitive_tags: Vec<String>,
     pub owner_id: Option<i64>,
     pub is_public_mode: bool,
     pub image_size: pixiv_client::ImageSize,
-    pub download_original_threshold: u8,
     pub require_mention_in_group: bool,
     pub cache_dir: String,
     pub log_dir: String,
@@ -36,14 +35,12 @@ pub struct BotHandlerConfig {
 #[derive(Clone)]
 pub struct BotHandler {
     pub(crate) repo: Arc<Repo>,
-    pub(crate) pixiv_client: PixivClient,
+    pub(crate) pixiv_client: Option<PixivClient>,
     pub(crate) notifier: Notifier,
     pub(crate) default_sensitive_tags: Vec<String>,
     pub(crate) owner_id: Option<i64>,
     pub(crate) is_public_mode: bool,
     pub(crate) image_size: pixiv_client::ImageSize,
-    /// 下载原图阈值 (1-10): 图片数量不超过此值时逐张发送原图
-    pub(crate) download_original_threshold: u8,
     /// 群组中是否需要 @bot 才响应 (默认: true)
     pub(crate) require_mention_in_group: bool,
     /// 缓存目录路径 (用于查看磁盘占用)
@@ -67,7 +64,6 @@ impl BotHandler {
             owner_id: config.owner_id,
             is_public_mode: config.is_public_mode,
             image_size: config.image_size,
-            download_original_threshold: config.download_original_threshold,
             require_mention_in_group: config.require_mention_in_group,
             cache_dir: config.cache_dir,
             log_dir: config.log_dir,
@@ -187,6 +183,10 @@ impl BotHandler {
         text: &str,
         ctx: crate::bot::UserChatContext,
     ) -> ResponseResult<()> {
+        let Some(pixiv_client) = &self.pixiv_client else {
+            return Ok(());
+        };
+
         let links = parse_pixiv_links(text);
         if links.is_empty() {
             return Ok(());
@@ -205,11 +205,18 @@ impl BotHandler {
         for link in links {
             match link {
                 PixivLink::Illust(illust_id) => {
-                    self.handle_illust_link(bot.clone(), chat_id, illust_id, chat_settings)
-                        .await?;
+                    self.handle_illust_link(
+                        bot.clone(),
+                        pixiv_client,
+                        chat_id,
+                        illust_id,
+                        chat_settings,
+                    )
+                    .await?;
                 }
                 PixivLink::User(user_id) => {
-                    self.handle_user_link(bot.clone(), chat_id, user_id).await?;
+                    self.handle_user_link(bot.clone(), pixiv_client, chat_id, user_id)
+                        .await?;
                 }
             }
         }
@@ -221,13 +228,14 @@ impl BotHandler {
     async fn handle_illust_link(
         &self,
         bot: ThrottledBot,
+        pixiv_client: &PixivClient,
         chat_id: ChatId,
         illust_id: u64,
         chat_settings: &crate::db::entities::chats::Model,
     ) -> ResponseResult<()> {
         info!("Fetching illust {} for chat {}", illust_id, chat_id);
 
-        let illust = match self.pixiv_client.get_illust_detail(illust_id).await {
+        let illust = match pixiv_client.get_illust_detail(illust_id).await {
             Ok(illust) => illust,
             Err(e) => {
                 error!("Failed to get illust {}: {:#}", illust_id, e);
@@ -247,7 +255,7 @@ impl BotHandler {
         let download_config = DownloadButtonConfig::for_pixiv_chat(illust.id, chat_settings);
 
         if illust.is_ugoira() {
-            let metadata_result = self.pixiv_client.get_ugoira_metadata(illust.id).await;
+            let metadata_result = pixiv_client.get_ugoira_metadata(illust.id).await;
 
             let metadata = match metadata_result {
                 Ok(metadata) => metadata,
@@ -318,12 +326,13 @@ impl BotHandler {
     async fn handle_user_link(
         &self,
         bot: ThrottledBot,
+        pixiv_client: &PixivClient,
         chat_id: ChatId,
         user_id: u64,
     ) -> ResponseResult<()> {
         info!("Subscribing to user {} for chat {}", user_id, chat_id);
 
-        let author = match self.pixiv_client.get_user_detail(user_id).await {
+        let author = match pixiv_client.get_user_detail(user_id).await {
             Ok(user) => user,
             Err(e) => {
                 error!("Failed to get user {}: {:#}", user_id, e);
