@@ -133,6 +133,7 @@ async fn missing_zip_cancellation_recovers_cleanup_before_reenqueue() {
         &variant,
         None,
         true,
+        None,
     )
     .await
     .unwrap()
@@ -187,6 +188,7 @@ async fn missing_zip_cancellation_recovers_cleanup_before_reenqueue() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -272,6 +274,7 @@ async fn download_tick_continues_after_due_cleanup_abort_failure() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -315,6 +318,7 @@ async fn download_tick_continues_after_due_cleanup_abort_failure() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -373,6 +377,7 @@ async fn download_tick_continues_after_due_cleanup_abort_failure() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -461,6 +466,7 @@ async fn stale_consumerless_upload_keeps_owned_family_through_abort_failure() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -515,6 +521,7 @@ async fn stale_consumerless_upload_keeps_owned_family_through_abort_failure() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -591,6 +598,7 @@ async fn normal_late_completion_keeps_owned_family_until_cleanup_reactivates() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -662,6 +670,7 @@ async fn normal_late_completion_keeps_owned_family_until_cleanup_reactivates() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -710,6 +719,7 @@ async fn background_late_completion_keeps_owned_family_until_cleanup_reactivates
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -807,6 +817,7 @@ async fn background_late_completion_keeps_owned_family_until_cleanup_reactivates
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()

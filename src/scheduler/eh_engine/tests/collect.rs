@@ -373,6 +373,7 @@ async fn backlog_ledgered_gallery_does_not_consume_enqueue_slot() {
                 title: "Ledgered Backlog Gallery".to_string(),
                 posted: 2301,
                 fingerprint: Some("2301|10|1000|false".to_string()),
+                filecount: Some(10),
             },
             EhPendingGallery {
                 gid: 2302,
@@ -380,15 +381,13 @@ async fn backlog_ledgered_gallery_does_not_consume_enqueue_slot() {
                 title: "Unsent Backlog Gallery".to_string(),
                 posted: 2302,
                 fingerprint: Some("2302|10|1000|false".to_string()),
+                filecount: Some(10),
             },
         ],
         pending_high_water_ts: 2302,
     };
 
-    let (_, state, remaining_slots) = engine
-        .drain_pending_backlog(&sub, state, 1, true, true)
-        .await
-        .unwrap();
+    let (_, state, remaining_slots) = engine.drain_pending_backlog(&sub, state, 1).await.unwrap();
 
     assert_eq!(remaining_slots, 0);
     assert_eq!(
@@ -462,6 +461,7 @@ async fn test_collect_drains_pending_backlog_before_search_failure() {
                 title: "Pending Before Failure".to_string(),
                 posted: 600,
                 fingerprint: None,
+                filecount: None,
             }],
             pending_high_water_ts: 600,
         })),

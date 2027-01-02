@@ -298,6 +298,7 @@ mod tests {
                 &variant,
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()
@@ -313,6 +314,7 @@ mod tests {
                 &variant,
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()

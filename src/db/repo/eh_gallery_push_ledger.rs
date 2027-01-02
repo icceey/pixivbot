@@ -5,6 +5,7 @@ use sea_orm::{ConnectionTrait, DatabaseTransaction, Statement};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EhPushSurface {
     Archive,
+    Media,
     Telegraph,
 }
 
@@ -15,18 +16,20 @@ pub async fn record_eh_push_in_txn(
     surface: EhPushSurface,
     sent_at: DateTime,
 ) -> Result<()> {
-    let (archive_sent_at, telegraph_sent_at) = match surface {
-        EhPushSurface::Archive => (Some(sent_at), None),
-        EhPushSurface::Telegraph => (None, Some(sent_at)),
+    let (archive_sent_at, media_sent_at, telegraph_sent_at) = match surface {
+        EhPushSurface::Archive => (Some(sent_at), None, None),
+        EhPushSurface::Media => (None, Some(sent_at), None),
+        EhPushSurface::Telegraph => (None, None, Some(sent_at)),
     };
     let statement = Statement::from_sql_and_values(
         txn.get_database_backend(),
         r#"
         INSERT INTO eh_gallery_push_ledger (
-            chat_id, gid, archive_sent_at, telegraph_sent_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?)
+            chat_id, gid, archive_sent_at, media_sent_at, telegraph_sent_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(chat_id, gid) DO UPDATE SET
             archive_sent_at = COALESCE(excluded.archive_sent_at, archive_sent_at),
+            media_sent_at = COALESCE(excluded.media_sent_at, media_sent_at),
             telegraph_sent_at = COALESCE(excluded.telegraph_sent_at, telegraph_sent_at),
             updated_at = excluded.updated_at
         "#,
@@ -34,6 +37,7 @@ pub async fn record_eh_push_in_txn(
             chat_id.into(),
             gid.into(),
             archive_sent_at.into(),
+            media_sent_at.into(),
             telegraph_sent_at.into(),
             sent_at.into(),
         ],
@@ -68,6 +72,7 @@ mod tests {
                 &EhGalleryVariant::archive("1280x"),
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()

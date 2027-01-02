@@ -243,67 +243,89 @@ pub(crate) fn eh_pending_telegraph_delivery_filter() -> SimpleExpr {
         .into()
 }
 
+/// SQL predicate matching deliveries that require ZIP archive delivery and have
+/// not persisted `archive_sent_at` yet. Legacy rows (`delivery_modes IS NULL`)
+/// follow `default_send_archive`; v1 rows inspect `delivery_modes` JSON.
+pub(crate) fn eh_pending_archive_delivery_filter(default_send_archive: bool) -> Condition {
+    let wants_archive = if default_send_archive {
+        Condition::any()
+            .add(eh_download_queue::Column::DeliveryModes.is_null())
+            .add(eh_download_queue::Column::DeliveryModes.like("%\"zip\"%"))
+    } else {
+        Condition::all()
+            .add(eh_download_queue::Column::DeliveryModes.is_not_null())
+            .add(eh_download_queue::Column::DeliveryModes.like("%\"zip\"%"))
+    };
+    Condition::all()
+        .add(wants_archive)
+        .add(eh_download_queue::Column::ArchiveSentAt.is_null())
+}
+
+/// SQL predicate matching deliveries that require direct media delivery
+/// (`photo` / `file` / `album`) and have not persisted `media_sent_at` yet.
+pub(crate) fn eh_pending_media_delivery_filter() -> Condition {
+    Condition::all()
+        .add(eh_download_queue::Column::DeliveryModes.is_not_null())
+        .add(
+            Condition::any()
+                .add(eh_download_queue::Column::DeliveryModes.like("%\"photo\"%"))
+                .add(eh_download_queue::Column::DeliveryModes.like("%\"file\"%"))
+                .add(eh_download_queue::Column::DeliveryModes.like("%\"album\"%")),
+        )
+        .add(eh_download_queue::Column::MediaSentAt.is_null())
+}
+
+/// SQL predicate matching deliveries that still need the downloaded local ZIP
+/// artifact (either to send as a ZIP archive or to extract direct media).
+pub(crate) fn eh_pending_local_artifact_delivery_filter(default_send_archive: bool) -> Condition {
+    Condition::any()
+        .add(eh_pending_archive_delivery_filter(default_send_archive))
+        .add(eh_pending_media_delivery_filter())
+}
+
 fn eh_delivery_is_ready_for_publish(
     delivery: &eh_download_queue::Model,
     job: &eh_gallery_jobs::Model,
-    send_archive: bool,
+    default_send_archive: bool,
 ) -> bool {
-    let archive_required = send_archive && delivery.archive_sent_at.is_none();
-    let telegraph_required = delivery.telegraph && delivery.telegraph_sent_at.is_none();
+    let local_artifact_required = delivery.needs_pending_local_artifact(default_send_archive);
+    let telegraph_required = delivery.needs_pending_telegraph();
     let telegraph_ready =
         job.telegraph_status == TELEGRAPH_STATUS_READY && job.telegraph_url.is_some();
+    let local_artifact_ready = job.status == JOB_STATUS_DOWNLOADED
+        && job.zip_path.is_some()
+        && job.cleanup_status == CLEANUP_STATUS_NONE;
 
     // A Telegraph consumer may not be claimed until the shared page is ready.
-    // Archive-only consumers intentionally do not wait for a pending, running,
-    // or terminally failed Telegraph upload.
-    if telegraph_required && !telegraph_ready {
-        return false;
-    }
-    if archive_required && job.cleanup_status != CLEANUP_STATUS_NONE {
-        return false;
-    }
-
-    let archive_ready = job.status == JOB_STATUS_DOWNLOADED && job.zip_path.is_some();
-    (archive_required && archive_ready)
-        || (telegraph_required && telegraph_ready)
-        || (!archive_required && !telegraph_required)
+    // Archive/media-only consumers intentionally do not wait for a pending,
+    // running, or terminally failed Telegraph upload.
+    (!telegraph_required || telegraph_ready) && (!local_artifact_required || local_artifact_ready)
 }
 
 /// SQL equivalent of `eh_delivery_is_ready_for_publish`, scoped to delivery
 /// rows joined with their shared jobs. This makes the claim selector read only
 /// a publishable row rather than materializing due-but-blocked deliveries.
-fn eh_delivery_ready_for_publish_filter(send_archive: bool) -> Condition {
-    let archive_pending = Condition::all()
-        .add(Expr::value(send_archive))
-        .add(eh_download_queue::Column::ArchiveSentAt.is_null());
+fn eh_delivery_ready_for_publish_filter(default_send_archive: bool) -> Condition {
+    let local_artifact_pending = eh_pending_local_artifact_delivery_filter(default_send_archive);
     let telegraph_pending = eh_pending_telegraph_delivery_filter();
     let telegraph_ready = Condition::all()
-        .add(telegraph_pending.clone())
         .add(eh_gallery_jobs::Column::TelegraphStatus.eq(TELEGRAPH_STATUS_READY))
         .add(eh_gallery_jobs::Column::TelegraphUrl.is_not_null());
-    let no_pending_surfaces = Condition::all()
-        .add(archive_pending.clone().not())
-        .add(telegraph_pending.clone().not());
-    let archive_ready = Condition::all()
-        .add(archive_pending.clone())
+    let local_artifact_ready = Condition::all()
         .add(eh_gallery_jobs::Column::Status.eq(JOB_STATUS_DOWNLOADED))
-        .add(eh_gallery_jobs::Column::ZipPath.is_not_null());
+        .add(eh_gallery_jobs::Column::ZipPath.is_not_null())
+        .add(eh_gallery_jobs::Column::CleanupStatus.eq(CLEANUP_STATUS_NONE));
+
     Condition::all()
         .add(
             Condition::any()
                 .add(telegraph_pending.not())
-                .add(telegraph_ready.clone()),
+                .add(telegraph_ready),
         )
         .add(
             Condition::any()
-                .add(telegraph_ready)
-                .add(archive_ready)
-                .add(no_pending_surfaces),
-        )
-        .add(
-            Condition::any()
-                .add(archive_pending.not())
-                .add(eh_gallery_jobs::Column::CleanupStatus.eq(CLEANUP_STATUS_NONE)),
+                .add(local_artifact_pending.not())
+                .add(local_artifact_ready),
         )
 }
 

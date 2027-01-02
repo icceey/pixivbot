@@ -185,6 +185,14 @@ impl Repo {
             let remaining_telegraph_ids = format_subscription_ids(&telegraph_ids);
             let canceled = remaining_ids.is_none();
             let telegraph_still_required = remaining_telegraph_ids.is_some();
+            let updated_delivery_modes = if telegraph_still_required {
+                row.delivery_modes.clone()
+            } else {
+                row.parsed_delivery_modes()
+                    .map(|modes| modes.without_telegraph().to_json())
+                    .transpose()
+                    .context("Failed to serialize EH delivery modes after telegraph cancel")?
+            };
             let new_status = if canceled && is_active_subscription_queue_status(&row.status) {
                 STATUS_CANCELED
             } else {
@@ -196,6 +204,7 @@ impl Repo {
                     telegraph_subscription_ids: Set(remaining_telegraph_ids),
                     status: Set(new_status.to_string()),
                     telegraph: Set(telegraph_still_required),
+                    delivery_modes: Set(updated_delivery_modes),
                     ..Default::default()
                 })
                 .filter(eh_download_queue::Column::Id.eq(row.id))
@@ -207,6 +216,10 @@ impl Repo {
                 .filter(telegraph_subscription_ids_filter(
                     row.telegraph_subscription_ids.clone(),
                 ))
+                .filter(match row.delivery_modes.as_deref() {
+                    Some(modes) => eh_download_queue::Column::DeliveryModes.eq(modes),
+                    None => eh_download_queue::Column::DeliveryModes.is_null(),
+                })
                 .exec(txn)
                 .await
                 .context("Failed to cancel eh subscription queue entry")?;
@@ -300,7 +313,9 @@ impl Repo {
                             telegraph_subscription_ids: Set(None),
                             telegraph_url: Set(None),
                             archive_sent_at: Set(None),
+                            media_sent_at: Set(None),
                             telegraph_sent_at: Set(None),
+                            delivery_modes: Set(None),
                             telegraph_rewrite_data: Set(None),
                             telegraph_rewrite_status: Set(None),
                             telegraph_rewrite_after: Set(None),

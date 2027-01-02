@@ -145,6 +145,33 @@ pub(super) async fn mock_tg_send_message(server: &MockServer) {
         .await;
 }
 
+pub(super) async fn mock_tg_send_photo(server: &MockServer, chat_id: i64) {
+    let body = serde_json::json!({
+        "ok": true,
+        "result": {"message_id": 44, "date": 1700000000, "chat": {"id": chat_id, "type": "private"}}
+    });
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendPhoto"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+pub(super) async fn mock_tg_send_media_group(server: &MockServer, chat_id: i64) {
+    let body = serde_json::json!({
+        "ok": true,
+        "result": [
+            {"message_id": 45, "date": 1700000000, "chat": {"id": chat_id, "type": "private"}},
+            {"message_id": 46, "date": 1700000000, "chat": {"id": chat_id, "type": "private"}}
+        ]
+    });
+    Mock::given(method("POST"))
+        .and(path("/botfake_token/SendMediaGroup"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
 pub(super) struct ArchiverPage<'a> {
     pub(super) original_cost: &'a str,
     pub(super) resample_cost: &'a str,
@@ -424,6 +451,7 @@ pub(super) async fn seed_ready_telegraph_job_with_deliveries(
                 &variant,
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()
@@ -439,6 +467,7 @@ pub(super) async fn seed_ready_telegraph_job_with_deliveries(
                 &variant,
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()

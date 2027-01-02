@@ -612,9 +612,9 @@ impl Repo {
                     return Ok(EhMissingZipResetOutcome::Stale);
                 }
 
-                // Other archive consumers may already have claimed their delivery.
-                // Put only marker-less archive work back into waiting; never erase a
-                // successfully sent surface marker.
+                // Other archive/media consumers may already have claimed their
+                // delivery. Put only consumers still waiting on the local ZIP
+                // back into waiting; never erase a successfully sent marker.
                 eh_download_queue::Entity::update_many()
                     .set(eh_download_queue::ActiveModel {
                         status: Set(DELIVERY_STATUS_WAITING.to_string()),
@@ -623,7 +623,7 @@ impl Repo {
                     })
                     .filter(eh_download_queue::Column::JobId.eq(job_id))
                     .filter(eh_download_queue::Column::Status.eq(DELIVERY_STATUS_PUBLISHING))
-                    .filter(eh_download_queue::Column::ArchiveSentAt.is_null())
+                    .filter(eh_pending_local_artifact_delivery_filter(true))
                     .exec(&txn)
                     .await
                     .context("Failed to release shared EH archive deliveries after missing ZIP")?;

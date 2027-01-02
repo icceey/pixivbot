@@ -9,6 +9,7 @@ pub struct Model {
     pub chat_id: i64,
     pub gid: i64,
     pub archive_sent_at: Option<DateTime>,
+    pub media_sent_at: Option<DateTime>,
     pub telegraph_sent_at: Option<DateTime>,
     pub updated_at: DateTime,
 }

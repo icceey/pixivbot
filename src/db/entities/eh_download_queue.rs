@@ -1,3 +1,4 @@
+use crate::db::types::EhDeliveryModes;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -59,9 +60,15 @@ pub struct Model {
     /// Timestamp when the archive ZIP was sent to the chat (publish stage).
     #[sea_orm(nullable)]
     pub archive_sent_at: Option<DateTime>,
+    /// Timestamp when direct media surfaces (`photo` / `file` / `album`) were sent.
+    #[sea_orm(nullable)]
+    pub media_sent_at: Option<DateTime>,
     /// Timestamp when the Telegraph link was sent to the chat (publish stage).
     #[sea_orm(nullable)]
     pub telegraph_sent_at: Option<DateTime>,
+    /// Optional JSON-serialized `EhDeliveryModes` overriding legacy `send_archive` / `telegraph`.
+    #[sea_orm(nullable)]
+    pub delivery_modes: Option<String>,
     #[sea_orm(nullable)]
     pub background_download_status: Option<String>,
     #[sea_orm(nullable)]
@@ -108,3 +115,65 @@ impl Related<super::eh_gallery_jobs::Entity> for Entity {
 }
 
 impl ActiveModelBehavior for ActiveModel {}
+
+impl Model {
+    pub fn parsed_delivery_modes(&self) -> Option<EhDeliveryModes> {
+        self.delivery_modes.as_deref().and_then(|raw| {
+            match EhDeliveryModes::from_json(raw) {
+                Ok(modes) => Some(modes),
+                Err(error) => {
+                    tracing::warn!(
+                        delivery_id = self.id,
+                        error = %error,
+                        "Failed to parse eh_download_queue.delivery_modes JSON; falling back to legacy mode"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    pub fn needs_archive(&self, default_send_archive: bool) -> bool {
+        match self.parsed_delivery_modes() {
+            Some(modes) => modes.needs_archive(),
+            None => default_send_archive,
+        }
+    }
+
+    pub fn needs_media(&self) -> bool {
+        match self.parsed_delivery_modes() {
+            Some(modes) => modes.needs_media(),
+            None => false,
+        }
+    }
+
+    pub fn needs_telegraph(&self) -> bool {
+        self.telegraph
+    }
+
+    pub fn needs_pending_archive(&self, default_send_archive: bool) -> bool {
+        self.needs_archive(default_send_archive) && self.archive_sent_at.is_none()
+    }
+
+    pub fn needs_pending_media(&self) -> bool {
+        self.needs_media() && self.media_sent_at.is_none()
+    }
+
+    pub fn needs_pending_telegraph(&self) -> bool {
+        self.needs_telegraph() && self.telegraph_sent_at.is_none()
+    }
+
+    pub fn needs_pending_local_artifact(&self, default_send_archive: bool) -> bool {
+        self.needs_pending_archive(default_send_archive) || self.needs_pending_media()
+    }
+
+    pub fn has_any_configured_surface(&self, default_send_archive: bool) -> bool {
+        self.needs_archive(default_send_archive) || self.needs_media() || self.needs_telegraph()
+    }
+
+    pub fn all_required_surfaces_sent(&self, default_send_archive: bool) -> bool {
+        !self.needs_pending_archive(default_send_archive)
+            && !self.needs_pending_media()
+            && !self.needs_pending_telegraph()
+    }
+}

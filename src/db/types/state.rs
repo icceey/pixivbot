@@ -225,6 +225,24 @@ pub struct EhPendingGallery {
     pub posted: i64,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filecount: Option<u32>,
+}
+
+impl EhPendingGallery {
+    /// Known gallery page count, falling back to the second field of
+    /// `source_fingerprint` (`{posted}|{filecount}|{filesize}|{expunged}`)
+    /// for backlog entries persisted before `filecount` was stored explicitly.
+    pub fn effective_filecount(&self) -> Option<u32> {
+        self.filecount.or_else(|| {
+            self.fingerprint
+                .as_deref()?
+                .split('|')
+                .nth(1)?
+                .parse::<u32>()
+                .ok()
+        })
+    }
 }
 
 impl EhTagState {

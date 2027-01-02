@@ -8,18 +8,19 @@ mod upload;
 pub(crate) use lifecycle::retire_consumerless_eh_job_in_txn;
 
 use super::Repo;
-use crate::config::EhentaiConfig;
+use crate::config::{EhentaiConfig, MultiDelivery};
 use crate::db::entities::{eh_download_queue, eh_gallery_jobs, eh_gallery_push_ledger};
 use crate::db::repo::eh_download_queue::{
-    claim_generation_filter, eh_pending_telegraph_delivery_filter, merge_subscription_ids,
-    merge_telegraph_subscription_ids, retry_on_sqlite_lock, EH_CHAT_LOCKS, SOURCE_DIRECT,
-    SOURCE_SUBSCRIPTION,
+    claim_generation_filter, eh_pending_local_artifact_delivery_filter,
+    eh_pending_telegraph_delivery_filter, merge_subscription_ids, merge_telegraph_subscription_ids,
+    retry_on_sqlite_lock, EH_CHAT_LOCKS, SOURCE_DIRECT, SOURCE_SUBSCRIPTION,
 };
 use crate::db::repo::eh_gallery_push_ledger::{record_eh_push_in_txn, EhPushSurface};
 use crate::db::repo::eh_gallery_results::{
     clear_rewritten_eh_gallery_result_in_txn, find_eh_gallery_result_in_txn,
     upsert_eh_gallery_result_in_txn,
 };
+use crate::db::types::EhDeliveryModes;
 use anyhow::{Context, Result};
 use chrono::{Local, Timelike};
 use eh_client::ArchiveArtifacts;
@@ -235,6 +236,7 @@ struct EhEnqueueRequest<'a> {
     fingerprint: Option<String>,
     telegraph: bool,
     send_archive: bool,
+    delivery_modes: Option<&'a EhDeliveryModes>,
     source: &'a str,
     subscription_id: Option<i32>,
     variant: &'a EhGalleryVariant,
@@ -260,17 +262,20 @@ async fn has_active_eh_delivery_in_txn(txn: &DatabaseTransaction, job_id: i32) -
         .any(|delivery| is_active_delivery_status(&delivery.status)))
 }
 
-async fn has_active_eh_archive_delivery_in_txn(
+async fn has_active_eh_local_artifact_delivery_in_txn(
     txn: &DatabaseTransaction,
     job_id: i32,
+    default_send_archive: bool,
 ) -> Result<bool> {
     Ok(eh_download_queue::Entity::find()
         .filter(eh_download_queue::Column::JobId.eq(job_id))
-        .filter(eh_download_queue::Column::ArchiveSentAt.is_null())
         .filter(eh_active_delivery_status_filter())
+        .filter(eh_pending_local_artifact_delivery_filter(
+            default_send_archive,
+        ))
         .one(txn)
         .await
-        .context("Failed to select active shared EH archive deliveries")?
+        .context("Failed to select active shared EH local-artifact deliveries")?
         .is_some())
 }
 
@@ -345,12 +350,11 @@ fn eh_active_delivery_status_filter() -> SimpleExpr {
     ])
 }
 
-fn eh_configured_source_surface_filter(send_archive: bool) -> SimpleExpr {
-    let mut source_surface = sea_orm::Condition::any();
-    if send_archive {
-        source_surface = source_surface.add(eh_download_queue::Column::ArchiveSentAt.is_null());
-    }
-    source_surface
+fn eh_configured_source_surface_filter(default_send_archive: bool) -> SimpleExpr {
+    sea_orm::Condition::any()
+        .add(eh_pending_local_artifact_delivery_filter(
+            default_send_archive,
+        ))
         .add(eh_pending_telegraph_delivery_filter())
         .into()
 }

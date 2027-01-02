@@ -24,6 +24,7 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
             &variant,
             Some(fingerprint),
             true,
+            None,
         )
         .await
         .unwrap()
@@ -181,6 +182,7 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
             &variant,
             Some(fingerprint),
             false,
+            None,
         )
         .await
         .unwrap()
@@ -302,6 +304,7 @@ async fn fingerprint_change_forces_full_refetch() {
             &variant,
             Some(new_fingerprint),
             false,
+            None,
         )
         .await
         .unwrap()
@@ -451,6 +454,7 @@ async fn configured_archive_delivery_then_later_telegraph_subscription() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -577,6 +581,7 @@ async fn configured_archive_delivery_then_later_telegraph_subscription() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()

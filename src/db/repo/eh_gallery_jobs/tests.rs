@@ -90,6 +90,7 @@ async fn subscription_enqueue_skips_fully_delivered_gallery() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -130,6 +131,7 @@ async fn subscription_enqueue_publishes_only_the_missing_surface() {
                 &EhGalleryVariant::archive("1280x"),
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()
@@ -206,6 +208,7 @@ async fn direct_enqueue_bypasses_ledger_dedup() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -230,6 +233,7 @@ async fn seed_rewrite_ready_job(
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -320,6 +324,7 @@ async fn late_older_ready_does_not_overwrite_newer_generation_result() {
             &variant,
             Some("fingerprint-a"),
             true,
+            None,
         )
         .await
         .unwrap()
@@ -335,6 +340,7 @@ async fn late_older_ready_does_not_overwrite_newer_generation_result() {
             &variant,
             Some("fingerprint-b"),
             true,
+            None,
         )
         .await
         .unwrap()
@@ -455,6 +461,7 @@ async fn new_fingerprint_preserves_ready_job_and_existing_result() {
             &variant,
             Some("fingerprint-a"),
             true,
+            None,
         )
         .await
         .unwrap()
@@ -498,6 +505,7 @@ async fn new_fingerprint_preserves_ready_job_and_existing_result() {
             &variant,
             Some("fingerprint-b"),
             true,
+            None,
         )
         .await
         .unwrap()
@@ -548,6 +556,7 @@ async fn late_telegraph_demand_applies_cached_result() {
             &variant,
             Some("fingerprint"),
             true,
+            None,
         )
         .await
         .unwrap()
@@ -584,6 +593,7 @@ async fn late_telegraph_demand_applies_cached_result() {
             &variant,
             Some("fingerprint"),
             true,
+            None,
         )
         .await
         .unwrap()
@@ -615,6 +625,7 @@ async fn claimed_cleanup_reactivates_archive_work_without_clearing_ready_telegra
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -683,6 +694,7 @@ async fn claimed_cleanup_reactivates_archive_work_without_clearing_ready_telegra
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -847,6 +859,7 @@ async fn active_telegraph_rewrite_releases_zip_without_retiring() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -940,6 +953,7 @@ async fn missing_zip_reset_stops_at_retry_limit_and_fails_deliveries() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -971,6 +985,7 @@ async fn missing_zip_reset_stops_at_retry_limit_and_fails_deliveries() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1102,7 +1117,7 @@ async fn stale_download_completion_cannot_overwrite_a_new_claim_or_append_a_ledg
         let variant = EhGalleryVariant::archive("1280x");
         let delivery = repo
             .enqueue_eh_download(
-                -100, 78, "token", "Gallery", false, "direct", &variant, None, true,
+                -100, 78, "token", "Gallery", false, "direct", &variant, None, true, None,
             )
             .await
             .unwrap()
@@ -1187,6 +1202,7 @@ async fn shared_job_crash_recovery_resets_each_claim_once() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1202,6 +1218,7 @@ async fn shared_job_crash_recovery_resets_each_claim_once() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1217,6 +1234,7 @@ async fn shared_job_crash_recovery_resets_each_claim_once() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1232,6 +1250,7 @@ async fn shared_job_crash_recovery_resets_each_claim_once() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1247,6 +1266,7 @@ async fn shared_job_crash_recovery_resets_each_claim_once() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1374,6 +1394,7 @@ async fn terminal_delivery_reenqueue_starts_a_clean_requested_wave() {
             &EhGalleryVariant::archive("980x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1426,6 +1447,7 @@ async fn terminal_delivery_reenqueue_starts_a_clean_requested_wave() {
             &EhGalleryVariant::archive("original"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()

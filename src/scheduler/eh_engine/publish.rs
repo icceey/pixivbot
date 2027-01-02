@@ -1,9 +1,12 @@
+use super::upload::is_uploadable_zip_entry;
 use crate::bot::notifier::Notifier;
-use crate::config::EhentaiConfig;
+use crate::config::delivery::dedup_preserving_order;
+use crate::config::{EhentaiConfig, MultiDelivery, SingleDelivery};
 use crate::db::repo::eh_download_queue::{EhDeliveryClaim, EH_CHAT_LOCKS, STATUS_PUBLISHING};
 use crate::db::repo::eh_gallery_jobs::{
     EhMissingZipResetOutcome, JOB_STATUS_DOWNLOADED, TELEGRAPH_STATUS_READY,
 };
+use crate::db::types::EhDeliveryModes;
 use crate::db::{
     entities::{eh_download_queue, eh_gallery_jobs},
     repo::Repo,
@@ -11,11 +14,52 @@ use crate::db::{
 use crate::scheduler::helpers::{get_chat_if_should_notify, sleep_or_shutdown};
 use anyhow::{Context, Result};
 use eh_client::EhClient;
+use std::path::{Path, PathBuf};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, MissedTickBehavior};
 use tracing::{error, info, warn};
+
+fn extract_uploadable_zip_images(
+    zip_path: &Path,
+) -> Result<(tempfile::TempDir, Vec<(PathBuf, String)>)> {
+    let zip_file = std::fs::File::open(zip_path).context("Failed to open EH ZIP")?;
+    let mut archive = zip::ZipArchive::new(zip_file).context("Failed to read EH ZIP archive")?;
+    let temp_dir =
+        tempfile::tempdir().context("Failed to create temp directory for EH media extraction")?;
+    let mut extracted = Vec::new();
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .context("Failed to read EH ZIP entry")?;
+        let entry_name = entry
+            .name()
+            .context("Failed to read EH ZIP entry name")?
+            .to_string();
+        if !is_uploadable_zip_entry(&entry_name) {
+            continue;
+        }
+        let raw_basename = entry_name.rsplit('/').next().unwrap_or(&entry_name);
+        let sanitized = crate::bot::sanitize_filename(raw_basename);
+        let display_name = if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+            format!("page_{:04}.jpg", extracted.len() + 1)
+        } else {
+            sanitized
+        };
+        let disk_path = temp_dir
+            .path()
+            .join(format!("{:04}_{}", extracted.len(), display_name));
+        let mut out = std::fs::File::create(&disk_path)
+            .with_context(|| format!("Failed to create extracted image {}", disk_path.display()))?;
+        std::io::copy(&mut entry, &mut out)
+            .with_context(|| format!("Failed to extract EH image '{}'", entry_name))?;
+        extracted.push((disk_path, display_name));
+    }
+
+    Ok((temp_dir, extracted))
+}
 
 pub struct EhPublishWorker {
     repo: Arc<Repo>,
@@ -163,10 +207,9 @@ impl EhPublishWorker {
                     .await
                 {
                     Ok(Some(claim)) => {
-                        let delivered = (!self.config.default_sends_archive()
-                            || claim.delivery.archive_sent_at.is_some())
-                            && (!claim.delivery.telegraph
-                                || claim.delivery.telegraph_sent_at.is_some());
+                        let delivered = claim
+                            .delivery
+                            .all_required_surfaces_sent(self.config.default_sends_archive());
                         let recovery = if delivered {
                             self.repo
                                 .mark_eh_delivery_done(
@@ -229,9 +272,9 @@ impl EhPublishWorker {
             );
             return Ok(());
         }
-        if !self.config.default_sends_archive()
-            && !delivery.telegraph
+        if !delivery.has_any_configured_surface(self.config.default_sends_archive())
             && delivery.archive_sent_at.is_none()
+            && delivery.media_sent_at.is_none()
             && delivery.telegraph_sent_at.is_none()
         {
             self.repo
@@ -244,10 +287,7 @@ impl EhPublishWorker {
                 .await?;
             return Ok(());
         }
-        if get_chat_if_should_notify(&self.repo, delivery.chat_id)
-            .await?
-            .is_none()
-        {
+        let Some(chat) = get_chat_if_should_notify(&self.repo, delivery.chat_id).await? else {
             self.repo
                 .defer_eh_delivery_publish(
                     &delivery,
@@ -259,11 +299,12 @@ impl EhPublishWorker {
                 delivery.id, delivery.chat_id
             );
             return Ok(());
-        }
+        };
 
-        let archive_required =
-            self.config.default_sends_archive() && delivery.archive_sent_at.is_none();
-        let telegraph_required = delivery.telegraph && delivery.telegraph_sent_at.is_none();
+        let archive_required = delivery.needs_pending_archive(self.config.default_sends_archive());
+        let media_required = delivery.needs_pending_media();
+        let local_artifact_required = archive_required || media_required;
+        let telegraph_required = delivery.needs_pending_telegraph();
         if telegraph_required
             && (job.telegraph_status != TELEGRAPH_STATUS_READY || job.telegraph_url.is_none())
         {
@@ -275,7 +316,9 @@ impl EhPublishWorker {
                 .await?;
             return Ok(());
         }
-        if archive_required && (job.status != JOB_STATUS_DOWNLOADED || job.zip_path.is_none()) {
+        if local_artifact_required
+            && (job.status != JOB_STATUS_DOWNLOADED || job.zip_path.is_none())
+        {
             self.repo
                 .defer_eh_delivery_publish(
                     &delivery,
@@ -285,17 +328,38 @@ impl EhPublishWorker {
             return Ok(());
         }
 
-        if archive_required {
-            let zip_path = job.zip_path.as_deref().expect("archive path checked above");
-            if !std::path::Path::new(zip_path).exists() {
+        if local_artifact_required {
+            let zip_path = job
+                .zip_path
+                .as_deref()
+                .expect("local artifact path checked above");
+            if !Path::new(zip_path).exists() {
                 self.handle_missing_zip(&delivery, &job).await?;
                 return Ok(());
             }
         }
 
         let chat_id = teloxide::types::ChatId(delivery.chat_id);
+        if media_required {
+            let zip_path = Path::new(
+                job.zip_path
+                    .as_deref()
+                    .expect("local artifact path checked before media delivery"),
+            );
+            if let Err(error) = self
+                .deliver_direct_media(chat_id, &delivery, zip_path, chat.blur_sensitive_tags)
+                .await
+                .context("Failed to send EH direct media")
+            {
+                self.retry_delivery_after_send_failure(&delivery, &error)
+                    .await?;
+                return Ok(());
+            }
+            self.repo.mark_eh_media_delivery_sent(&delivery).await?;
+        }
+
         if archive_required {
-            let zip_path = std::path::Path::new(
+            let zip_path = Path::new(
                 job.zip_path
                     .as_deref()
                     .expect("archive path checked before send"),
@@ -309,7 +373,7 @@ impl EhPublishWorker {
             );
             if let Err(error) = self
                 .notifier
-                .send_document(chat_id, zip_path, &filename, &caption)
+                .send_document(chat_id, zip_path, &filename, Some(&caption), false)
                 .await
                 .context("Failed to send archive document")
             {
@@ -429,6 +493,156 @@ impl EhPublishWorker {
                 "Shared EH publish delivery {} for chat {} will retry: {:#}",
                 delivery.id, delivery.chat_id, error
             );
+        }
+        Ok(())
+    }
+
+    async fn deliver_direct_media(
+        &self,
+        chat_id: teloxide::types::ChatId,
+        delivery: &eh_download_queue::Model,
+        zip_path: &Path,
+        has_spoiler: bool,
+    ) -> Result<()> {
+        let modes = delivery
+            .parsed_delivery_modes()
+            .context("Direct EH media delivery requires delivery_modes")?;
+        let zip_path_owned = zip_path.to_path_buf();
+        let (_temp_dir, images) =
+            tokio::task::spawn_blocking(move || extract_uploadable_zip_images(&zip_path_owned))
+                .await
+                .context("EH ZIP image extraction task failed")??;
+        anyhow::ensure!(
+            !images.is_empty(),
+            "No uploadable images found in downloaded EH ZIP"
+        );
+
+        let caption = self.build_caption(delivery);
+        self.send_extracted_images(chat_id, &modes, &images, &caption, has_spoiler)
+            .await
+    }
+
+    async fn send_extracted_images(
+        &self,
+        chat_id: teloxide::types::ChatId,
+        modes: &EhDeliveryModes,
+        images: &[(PathBuf, String)],
+        caption: &str,
+        has_spoiler: bool,
+    ) -> Result<()> {
+        let mut sent_any = false;
+        if let [(path, filename)] = images {
+            let single_modes = if !modes.single.is_empty() {
+                modes.single.clone()
+            } else {
+                dedup_preserving_order(
+                    modes
+                        .multi
+                        .iter()
+                        .filter_map(|mode| match mode {
+                            MultiDelivery::Album => Some(SingleDelivery::Photo),
+                            MultiDelivery::File => Some(SingleDelivery::File),
+                            MultiDelivery::Zip | MultiDelivery::Telegraph => None,
+                        })
+                        .collect(),
+                )
+            };
+            for mode in single_modes {
+                let mode_caption = (!sent_any).then_some(caption);
+                let silent = sent_any;
+                match mode {
+                    SingleDelivery::Photo => {
+                        let result = self
+                            .notifier
+                            .notify_with_local_images(
+                                chat_id,
+                                std::slice::from_ref(path),
+                                mode_caption,
+                                has_spoiler,
+                                silent,
+                            )
+                            .await;
+                        anyhow::ensure!(
+                            result.is_complete_success(),
+                            "Failed to send EH single photo"
+                        );
+                    }
+                    SingleDelivery::File => {
+                        self.notifier
+                            .send_document(chat_id, path, filename, mode_caption, silent)
+                            .await
+                            .context("Failed to send EH single image document")?;
+                    }
+                }
+                sent_any = true;
+            }
+            return Ok(());
+        }
+
+        let multi_media_modes: Vec<MultiDelivery> = {
+            let explicit: Vec<MultiDelivery> = modes
+                .multi
+                .iter()
+                .copied()
+                .filter(|mode| matches!(mode, MultiDelivery::Album | MultiDelivery::File))
+                .collect();
+            if !explicit.is_empty() {
+                explicit
+            } else {
+                dedup_preserving_order(
+                    modes
+                        .single
+                        .iter()
+                        .map(|mode| match mode {
+                            SingleDelivery::Photo => MultiDelivery::Album,
+                            SingleDelivery::File => MultiDelivery::File,
+                        })
+                        .collect(),
+                )
+            }
+        };
+
+        for mode in multi_media_modes {
+            match mode {
+                MultiDelivery::Album => {
+                    let paths: Vec<PathBuf> = images.iter().map(|(path, _)| path.clone()).collect();
+                    let mode_caption = (!sent_any).then_some(caption);
+                    let result = self
+                        .notifier
+                        .notify_with_local_images(
+                            chat_id,
+                            &paths,
+                            mode_caption,
+                            has_spoiler,
+                            sent_any,
+                        )
+                        .await;
+                    anyhow::ensure!(
+                        result.is_complete_success(),
+                        "Failed to send EH album ({}/{} images failed)",
+                        result.failed_indices.len(),
+                        paths.len()
+                    );
+                }
+                MultiDelivery::File => {
+                    for (idx, (path, filename)) in images.iter().enumerate() {
+                        let doc_caption = (!sent_any && idx == 0).then_some(caption);
+                        let silent = sent_any || idx > 0;
+                        self.notifier
+                            .send_document(chat_id, path, filename, doc_caption, silent)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed to send EH image document {}/{}",
+                                    idx + 1,
+                                    images.len()
+                                )
+                            })?;
+                    }
+                }
+                MultiDelivery::Zip | MultiDelivery::Telegraph => {}
+            }
+            sent_any = true;
         }
         Ok(())
     }

@@ -484,8 +484,6 @@ pub struct EhentaiConfig {
     )]
     pub download_resolution: String,
     /// Default delivery modes for single-page galleries (default: `["photo"]`).
-    // Enforces v1.0 config deserialization/validation; consumed by EH single-page delivery in Milestone 2.
-    #[allow(dead_code)]
     #[serde(
         default = "default_eh_single",
         deserialize_with = "deserialize_non_empty_delivery"

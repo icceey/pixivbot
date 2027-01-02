@@ -632,17 +632,31 @@ impl Repo {
                 let now = Local::now().naive_local();
                 let mut deliveries = Vec::with_capacity(candidates.len());
                 for delivery in candidates {
+                    let needs_archive = delivery.needs_archive(send_archive);
+                    let needs_media = delivery.needs_media();
+                    let has_other_surface = needs_archive || needs_media;
+                    let other_surfaces_all_sent = (!needs_archive
+                        || delivery.archive_sent_at.is_some())
+                        && (!needs_media || delivery.media_sent_at.is_some());
+                    let stripped_delivery_modes = delivery
+                        .parsed_delivery_modes()
+                        .map(|modes| modes.without_telegraph().to_json())
+                        .transpose()
+                        .context(
+                            "Failed to serialize EH delivery modes after terminal Telegraph failure",
+                        )?;
                     let mut transition = eh_download_queue::Entity::update_many()
                         .filter(eh_download_queue::Column::Id.eq(delivery.id))
                         .filter(eh_download_queue::Column::JobId.eq(job_id))
                         .filter(eh_download_queue::Column::Telegraph.eq(true))
                         .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
                         .filter(eh_download_queue::Column::Status.eq(&delivery.status));
-                    if send_archive {
+                    if has_other_surface {
                         transition = transition.set(eh_download_queue::ActiveModel {
                             telegraph: Set(false),
                             telegraph_subscription_ids: Set(None),
-                            status: Set((if delivery.archive_sent_at.is_some() {
+                            delivery_modes: Set(stripped_delivery_modes),
+                            status: Set((if other_surfaces_all_sent {
                                 DELIVERY_STATUS_DONE
                             } else {
                                 DELIVERY_STATUS_WAITING
@@ -651,7 +665,7 @@ impl Repo {
                             next_retry_at: Set(None),
                             ..Default::default()
                         });
-                        if delivery.archive_sent_at.is_some() {
+                        if other_surfaces_all_sent {
                             transition = transition.col_expr(
                                 eh_download_queue::Column::CompletedAt,
                                 Expr::value(Some(now)),
@@ -674,6 +688,14 @@ impl Repo {
                         .filter(nullable_eq(
                             eh_download_queue::Column::ArchiveSentAt,
                             delivery.archive_sent_at,
+                        ))
+                        .filter(nullable_eq(
+                            eh_download_queue::Column::MediaSentAt,
+                            delivery.media_sent_at,
+                        ))
+                        .filter(nullable_eq(
+                            eh_download_queue::Column::DeliveryModes,
+                            delivery.delivery_modes.as_deref(),
                         ))
                         .exec(&txn)
                         .await
@@ -812,12 +834,7 @@ impl Repo {
                 .context("Failed to select unclaimed shared EH Telegraph jobs")?;
             let mut changed = 0;
             for job in jobs {
-                let deliveries = eh_download_queue::Entity::update_many()
-                    .set(eh_download_queue::ActiveModel {
-                        telegraph: Set(false),
-                        telegraph_subscription_ids: Set(None),
-                        ..Default::default()
-                    })
+                let candidate_deliveries = eh_download_queue::Entity::find()
                     .filter(eh_download_queue::Column::JobId.eq(job.id))
                     .filter(eh_download_queue::Column::Telegraph.eq(true))
                     .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
@@ -825,10 +842,42 @@ impl Repo {
                         eh_download_queue::Column::Status
                             .is_in([DELIVERY_STATUS_WAITING, DELIVERY_STATUS_PUBLISHING]),
                     )
-                    .exec(&txn)
+                    .all(&txn)
                     .await
-                    .context("Failed to remove unclaimed shared EH Telegraph delivery intent")?;
-                if deliveries.rows_affected == 0 {
+                    .context("Failed to select unclaimed shared EH Telegraph deliveries")?;
+                let mut updated_deliveries = 0u64;
+                for delivery in candidate_deliveries {
+                    let stripped_delivery_modes = delivery
+                        .parsed_delivery_modes()
+                        .map(|modes| modes.without_telegraph().to_json())
+                        .transpose()
+                        .context(
+                            "Failed to serialize EH delivery modes while disabling Telegraph",
+                        )?;
+                    let updated = eh_download_queue::Entity::update_many()
+                        .set(eh_download_queue::ActiveModel {
+                            telegraph: Set(false),
+                            telegraph_subscription_ids: Set(None),
+                            delivery_modes: Set(stripped_delivery_modes),
+                            ..Default::default()
+                        })
+                        .filter(eh_download_queue::Column::Id.eq(delivery.id))
+                        .filter(eh_download_queue::Column::JobId.eq(job.id))
+                        .filter(eh_download_queue::Column::Telegraph.eq(true))
+                        .filter(eh_download_queue::Column::TelegraphSentAt.is_null())
+                        .filter(eh_download_queue::Column::Status.eq(&delivery.status))
+                        .filter(nullable_eq(
+                            eh_download_queue::Column::DeliveryModes,
+                            delivery.delivery_modes.as_deref(),
+                        ))
+                        .exec(&txn)
+                        .await
+                        .context(
+                            "Failed to remove unclaimed shared EH Telegraph delivery intent",
+                        )?;
+                    updated_deliveries += updated.rows_affected;
+                }
+                if updated_deliveries == 0 {
                     continue;
                 }
                 self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(&txn, job.id, true)
