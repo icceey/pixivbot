@@ -3,6 +3,7 @@ use crate::bot::BotHandler;
 use crate::db::types::UserRole;
 use teloxide::prelude::*;
 use teloxide::types::ParseMode;
+use teloxide::utils::html;
 use tracing::{error, info};
 
 impl BotHandler {
@@ -37,7 +38,9 @@ impl BotHandler {
         let target = match resolve_admin_target(&bot, &self.repo, msg, &args).await {
             Ok(id) => id,
             Err(message) => {
-                bot.send_message(chat_id, message).await?;
+                bot.send_message(chat_id, message)
+                    .parse_mode(ParseMode::Html)
+                    .await?;
                 return Ok(());
             }
         };
@@ -62,11 +65,17 @@ impl BotHandler {
         };
         match result {
             Ok(user) => {
+                crate::bot::sync_user_commands(&bot, self, user.id, role).await;
+
                 bot.send_message(
                     chat_id,
-                    format!("✅ 成功将用户 `{}` 的角色设置为 **{}**", user.id, role),
+                    format!(
+                        "✅ 已将用户 <code>{}</code> 的角色设置为 <b>{}</b>",
+                        user.id,
+                        html::escape(&role.to_string())
+                    ),
                 )
-                .parse_mode(ParseMode::MarkdownV2)
+                .parse_mode(ParseMode::Html)
                 .await?;
 
                 info!("Owner set user {} role to {:?}", target_user_id, role);
@@ -75,8 +84,9 @@ impl BotHandler {
                 error!("Failed to set user role: {:#}", e);
                 bot.send_message(
                     chat_id,
-                    "❌ 设置用户角色失败。不能修改 Owner；数字 ID、用户名及取消操作的目标须已登记。",
+                    "❌ 设置用户角色失败（不能修改 Owner；数字 ID、用户名及取消操作的目标须已登记）",
                 )
+                .parse_mode(ParseMode::Html)
                 .await?;
             }
         }
@@ -126,12 +136,12 @@ impl BotHandler {
                     bot.send_message(
                         current_chat_id,
                         if enabled {
-                            "❌ 用法: `/enablechat [chat_id]`"
+                            "❌ 无效的聊天 ID\n示例：<code>/enablechat -1001234567890</code>"
                         } else {
-                            "❌ 用法: `/disablechat [chat_id]`"
+                            "❌ 无效的聊天 ID\n示例：<code>/disablechat -1001234567890</code>"
                         },
                     )
-                    .parse_mode(ParseMode::MarkdownV2)
+                    .parse_mode(ParseMode::Html)
                     .await?;
                     return Ok(());
                 }
@@ -149,18 +159,18 @@ impl BotHandler {
 
                 let message = if enabled {
                     if is_current_chat {
-                        "✅ 当前聊天已成功启用".to_string()
+                        "✅ 当前聊天已启用".to_string()
                     } else {
-                        format!("✅ 聊天 `{}` 已成功启用", target_chat_id)
+                        format!("✅ 聊天 <code>{}</code> 已启用", target_chat_id)
                     }
                 } else if is_current_chat {
-                    "✅ 当前聊天已成功禁用".to_string()
+                    "✅ 当前聊天已禁用".to_string()
                 } else {
-                    format!("✅ 聊天 `{}` 已成功禁用", target_chat_id)
+                    format!("✅ 聊天 <code>{}</code> 已禁用", target_chat_id)
                 };
 
                 bot.send_message(current_chat_id, message)
-                    .parse_mode(ParseMode::MarkdownV2)
+                    .parse_mode(ParseMode::Html)
                     .await?;
 
                 info!(
@@ -172,6 +182,7 @@ impl BotHandler {
             Err(e) => {
                 error!("Failed to set chat enabled status: {:#}", e);
                 bot.send_message(current_chat_id, "❌ 更新聊天状态失败")
+                    .parse_mode(ParseMode::Html)
                     .await?;
             }
         }
@@ -214,7 +225,7 @@ async fn resolve_admin_target(
             !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         })
         .ok_or(
-            "❌ 用法：/setadmin 或 /unsetadmin <user_id|@username>，也可不带参数回复用户消息。",
+            "❌ 请提供 <code>user_id</code>、<code>@username</code> 或回复真实用户的消息\n示例：<code>/setadmin 123456789</code>",
         )?;
     let candidates = repo.get_username_candidates(username).await.map_err(|e| {
         error!("Failed to look up username: {:#}", e);

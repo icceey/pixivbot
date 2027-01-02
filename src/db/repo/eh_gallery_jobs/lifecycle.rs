@@ -162,18 +162,18 @@ impl Repo {
                 );
                 let has_usable_ready_telegraph =
                     job.telegraph_status == TELEGRAPH_STATUS_READY && job.telegraph_url.is_some();
-                let archive_source_required = send_archive
-                    && deliveries.iter().any(|delivery| {
-                        is_active_delivery_status(&delivery.status)
-                            && delivery.archive_sent_at.is_none()
-                    });
+                let local_artifact_source_required = deliveries.iter().any(|delivery| {
+                    is_active_delivery_status(&delivery.status)
+                        && delivery.needs_pending_local_artifact(send_archive)
+                });
                 let telegraph_source_required = !has_usable_ready_telegraph
                     && deliveries.iter().any(|delivery| {
                         is_active_delivery_status(&delivery.status)
                             && delivery.telegraph
                             && delivery.telegraph_sent_at.is_none()
                     });
-                let source_work_required = archive_source_required || telegraph_source_required;
+                let source_work_required =
+                    local_artifact_source_required || telegraph_source_required;
 
                 let mut changes = eh_gallery_jobs::ActiveModel {
                     cleanup_status: Set(CLEANUP_STATUS_NONE.to_string()),
@@ -536,11 +536,10 @@ impl Repo {
                 || job.telegraph_rewrite_status.as_deref() == Some(TELEGRAPH_REWRITE_STATUS_FAILED);
             let clear_rewrite_payload =
                 rewrite_is_terminal && !rewrite_in_progress && job.telegraph_rewrite_data.is_some();
-            let archive_still_needed = send_archive
-                && deliveries.iter().any(|delivery| {
-                    is_active_delivery_status(&delivery.status)
-                        && delivery.archive_sent_at.is_none()
-                });
+            let local_artifact_still_needed = deliveries.iter().any(|delivery| {
+                is_active_delivery_status(&delivery.status)
+                    && delivery.needs_pending_local_artifact(send_archive)
+            });
             let upload_in_flight = job.telegraph_status == TELEGRAPH_STATUS_UPLOADING;
             let upload_still_needs_zip = upload_in_flight
                 || (job.telegraph_status == TELEGRAPH_STATUS_PENDING && job.telegraph_required);
@@ -556,7 +555,7 @@ impl Repo {
                             && delivery.telegraph_sent_at.is_none()
                     }));
             let remove_archive_family = job.zip_path.is_some()
-                && !archive_still_needed
+                && !local_artifact_still_needed
                 && !upload_still_needs_zip
                 && !download_still_needs_zip;
             let retire = !has_active_delivery

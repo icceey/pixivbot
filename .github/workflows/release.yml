@@ -73,9 +73,6 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
-            archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
@@ -117,7 +114,7 @@ jobs:
       - name: Build Binary
         shell: bash
         run: |
-          cargo build --release --target ${{ matrix.target }} --features ffmpeg-codec
+          cargo build --release --target ${{ matrix.target }} --features ffmpeg-codec --locked
 
       - name: Prepare Archive
         id: prepare_archive

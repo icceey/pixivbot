@@ -14,8 +14,6 @@ pub enum TaskType {
     PixivTag,
     #[sea_orm(string_value = "booru_tag")]
     BooruTag,
-    #[sea_orm(string_value = "booru_pool")]
-    BooruPool,
     #[sea_orm(string_value = "booru_ranking")]
     BooruRanking,
     #[sea_orm(string_value = "ehentai")]
@@ -29,7 +27,6 @@ impl fmt::Display for TaskType {
             TaskType::Ranking => write!(f, "ranking"),
             TaskType::PixivTag => write!(f, "pixiv_tag"),
             TaskType::BooruTag => write!(f, "booru_tag"),
-            TaskType::BooruPool => write!(f, "booru_pool"),
             TaskType::BooruRanking => write!(f, "booru_ranking"),
             TaskType::Ehentai => write!(f, "ehentai"),
         }

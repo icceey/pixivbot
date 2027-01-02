@@ -1,19 +1,43 @@
 use teloxide::types::ChatId;
 
-/// Maximum number of subscriptions per page
-pub(crate) const PAGE_SIZE: usize = 50;
+/// Maximum number of subscriptions per page (also bounded by Telegram's 4096 UTF-16 limit).
+pub(crate) const PAGE_SIZE: usize = 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Optional channel or Booru-site filter for `/list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ListFilter {
+    #[default]
+    All,
+    Pixiv,
+    Booru,
+    Ehentai,
+    BooruSite(String),
+}
+
+impl ListFilter {
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::All => "全部".to_string(),
+            Self::Pixiv => "Pixiv".to_string(),
+            Self::Booru => "Booru".to_string(),
+            Self::Ehentai => "E-Hentai".to_string(),
+            Self::BooruSite(site) => site.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListPaginationAction {
     Noop,
     Page {
         page: usize,
         target_chat_id: Option<ChatId>,
         is_channel: bool,
+        filter: ListFilter,
     },
 }
 
-/// 批量操作结果收集器
+/// 批量操作结果收集器（HTML 渲染）
 pub(crate) struct BatchResult {
     success: Vec<String>,
     failed: Vec<String>,
@@ -52,7 +76,7 @@ impl BatchResult {
             response.push_str(success_prefix);
             response.push('\n');
             for item in &self.success {
-                response.push_str(&format!("  • {}\n", item));
+                response.push_str(&format!("• {item}\n"));
             }
             if let Some(suffix) = success_suffix {
                 response.push_str(suffix);
@@ -66,10 +90,10 @@ impl BatchResult {
             response.push_str(failure_prefix);
             response.push('\n');
             for item in &self.failed {
-                response.push_str(&format!("  • {}\n", item));
+                response.push_str(&format!("• {item}\n"));
             }
         }
 
-        response
+        response.trim_end().to_string()
     }
 }

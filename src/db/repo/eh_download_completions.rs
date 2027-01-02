@@ -75,7 +75,7 @@ mod tests {
         let variant = EhGalleryVariant::archive("1280x");
         let first_delivery = repo
             .enqueue_eh_download(
-                1, 410, "token", "First", false, "direct", &variant, None, true,
+                1, 410, "token", "First", false, "direct", &variant, None, true, None,
             )
             .await
             .unwrap()
@@ -122,7 +122,7 @@ mod tests {
 
         let second_delivery = repo
             .enqueue_eh_download(
-                1, 410, "token", "Second", false, "direct", &variant, None, true,
+                1, 410, "token", "Second", false, "direct", &variant, None, true, None,
             )
             .await
             .unwrap()

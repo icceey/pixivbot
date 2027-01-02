@@ -78,6 +78,7 @@ mod tests {
                 &EhGalleryVariant::archive("1280x"),
                 None,
                 true,
+                None,
             )
             .await?
             .expect("delivery should be enqueued");
@@ -116,6 +117,7 @@ mod tests {
                 &EhGalleryVariant::archive("1280x"),
                 None,
                 true,
+                None,
             )
             .await?
             .expect("delivery should be enqueued");

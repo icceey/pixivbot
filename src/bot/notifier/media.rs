@@ -127,23 +127,54 @@ impl Notifier {
         Ok(message.id.0)
     }
 
-    /// 发送文档 (ZIP/文件) 并返回消息ID
+    /// 发送文档 (ZIP/原图文件) 并返回消息ID（Telegram 协议不支持文档 spoiler）
     ///
-    /// 用于 e-hentai 归档下载发送。caption 使用 MarkdownV2 格式。
+    /// caption 使用 MarkdownV2 格式。
     pub async fn send_document(
         &self,
         chat_id: ChatId,
         path: &Path,
         filename: &str,
-        caption: &str,
+        caption: Option<&str>,
+        silent: bool,
     ) -> Result<i32> {
         let mut req = self.bot.send_document(
             chat_id,
             InputFile::file(path).file_name(filename.to_string()),
         );
-        req = req.caption(caption).parse_mode(ParseMode::MarkdownV2);
+        if silent {
+            req = req.disable_notification(true);
+        }
+        if let Some(c) = caption {
+            req = req.caption(c).parse_mode(ParseMode::MarkdownV2);
+        }
         let message = req.await.context("Send document failed")?;
         Ok(message.id.0)
+    }
+
+    /// 下载单个原图并作为未压缩文件发送（`sendDocument`，Telegram 协议不支持文档 spoiler），返回消息 ID
+    pub async fn notify_with_document_url(
+        &self,
+        chat_id: ChatId,
+        image_url: &str,
+        filename: &str,
+        caption: Option<&str>,
+        silent: bool,
+    ) -> Result<i32> {
+        if let Err(e) = self
+            .bot
+            .send_chat_action(chat_id, teloxide::types::ChatAction::UploadDocument)
+            .await
+        {
+            tracing::warn!("Failed to set chat action for chat {}: {:#}", chat_id, e);
+        }
+        let local_path = self
+            .downloader
+            .download(image_url)
+            .await
+            .context("Document image download failed")?;
+        self.send_document(chat_id, &local_path, filename, caption, silent)
+            .await
     }
 
     /// 发送纯文本消息并返回消息ID

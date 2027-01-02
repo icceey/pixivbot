@@ -1,7 +1,9 @@
 use super::download::ReplyContent;
+use super::export::DownloadOutputs;
 use crate::booru::BooruSiteRegistry;
 use crate::bot::link_handler::{parse_pixiv_links, PixivLink};
 use crate::bot::{notifier::ThrottledBot, permissions, BotHandler};
+use crate::config::MultiDelivery;
 use crate::pixiv::PixivGallery;
 use crate::scheduler::CollectionSource;
 use booru_client::BooruEngineType;
@@ -30,33 +32,45 @@ impl BotHandler {
         msg: &Message,
         chat_id: ChatId,
         args: &str,
-        telegraph: bool,
+        requested_outputs: Option<&DownloadOutputs>,
+        default_outputs: &[MultiDelivery],
     ) -> ResponseResult<bool> {
         let Some(parsed) = parse_collection_command(msg, args, &self.booru_registry) else {
             return Ok(false);
         };
-        if telegraph && !self.has_telegraph {
-            bot.send_message(
-                chat_id,
-                "❌ 暂时无法生成阅读链接。可用 /download 下载 ZIP 文件。",
-            )
-            .await?;
+        let source = match parsed {
+            Ok(source) => source,
+            Err(message) => {
+                bot.send_message(chat_id, format!("❌ {message}")).await?;
+                return Ok(true);
+            }
+        };
+        if matches!(source, CollectionSource::Pixiv(_)) && self.pixiv_client.is_none() {
+            bot.send_message(chat_id, "Pixiv 功能未启用").await?;
             return Ok(true);
         }
+        let outputs = match requested_outputs {
+            Some(requested) => match requested.to_collection_outputs() {
+                Ok(outputs) => outputs,
+                Err(message) => {
+                    bot.send_message(chat_id, format!("❌ {message}")).await?;
+                    return Ok(true);
+                }
+            },
+            None => default_outputs.to_vec(),
+        };
         let Some(actor) = permissions::message_actor(msg) else {
             return Ok(true);
         };
-        match parsed {
-            Ok(source) => {
-                self.enqueue_collection_export(bot, chat_id, actor.id, source, telegraph)
-                    .await?;
-            }
-            Err(message) => {
-                bot.send_message(chat_id, format!("❌ {message}")).await?;
-            }
-        }
+        self.enqueue_collection_export(bot, chat_id, actor.id, source, &outputs)
+            .await?;
         Ok(true)
     }
+}
+
+fn strip_limit_value(token: &str) -> Option<&str> {
+    let (key, value) = token.split_once('=')?;
+    key.eq_ignore_ascii_case("limit").then_some(value)
 }
 
 fn parse_collection_command(
@@ -64,7 +78,17 @@ fn parse_collection_command(
     args: &str,
     registry: &BooruSiteRegistry,
 ) -> Option<ParsedSource> {
-    if !args.trim().is_empty() {
+    let mut explicit_limit_tokens = Vec::new();
+    let mut has_non_limit_arg = false;
+    for token in args.split_whitespace() {
+        if strip_limit_value(token).is_some() {
+            explicit_limit_tokens.push(token);
+        } else {
+            has_non_limit_arg = true;
+        }
+    }
+
+    if has_non_limit_arg {
         return parse_collection_input(args, HashSet::new(), false, true, registry);
     }
 
@@ -72,13 +96,17 @@ fn parse_collection_command(
     let content = ReplyContent::from_reply(msg)?;
     let urls = content.entity_urls.into_iter().collect();
     let bot_reply = reply.from.as_ref().is_some_and(|user| user.is_bot);
-    parse_collection_input(
+    let parsed = parse_collection_input(
         &content.text_without_links,
         urls,
         bot_reply,
         false,
         registry,
-    )
+    )?;
+    if explicit_limit_tokens.is_empty() {
+        return Some(parsed);
+    }
+    Some(parsed.and_then(|source| apply_options(source, explicit_limit_tokens.into_iter(), true)))
 }
 
 fn parse_collection_input(
@@ -139,7 +167,7 @@ fn apply_options<'a>(
 ) -> ParsedSource {
     let mut has_limit = false;
     for token in tokens {
-        if let Some(value) = token.strip_prefix("limit=") {
+        if let Some(value) = strip_limit_value(token) {
             let CollectionSource::Pixiv(PixivGallery::Ranking { limit, .. }) = &mut source else {
                 return Err("limit=N 只适用于 Pixiv 日期榜单。");
             };
@@ -477,6 +505,19 @@ mod tests {
         }
         assert!(matches!(
             parse(&format!("{ranking} limit=101")),
+            Some(Err(_))
+        ));
+        let reply_ranking = command_reply(json!({"text": ranking}), false);
+        assert!(matches!(
+            parse_collection_command(&reply_ranking, "LIMIT=25", &registry),
+            Some(Ok(CollectionSource::Pixiv(PixivGallery::Ranking {
+                limit: 25,
+                ..
+            })))
+        ));
+        let reply_author = command_reply(json!({"text": "https://www.pixiv.net/users/123"}), false);
+        assert!(matches!(
+            parse_collection_command(&reply_author, "limit=25", &registry),
             Some(Err(_))
         ));
     }

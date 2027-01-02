@@ -40,6 +40,10 @@ fn is_uploadable_zip_image_name(name: &str) -> bool {
         || name.ends_with(".webp")
 }
 
+pub(super) fn is_uploadable_zip_entry(name: &str) -> bool {
+    !name.ends_with('/') && is_uploadable_zip_image_name(&name.to_lowercase())
+}
+
 /// Collect the entry names of uploadable image files inside a ZIP archive,
 /// preserving their original `ZipFile::name()` spelling and archive order.
 ///
@@ -53,7 +57,7 @@ pub(super) fn collect_uploadable_zip_entry_names(
     let mut names = Vec::new();
     for name in archive.file_names() {
         let name = name?;
-        if !name.ends_with('/') && is_uploadable_zip_image_name(&name.to_lowercase()) {
+        if is_uploadable_zip_entry(&name) {
             names.push(name.into_owned());
         }
     }
@@ -124,7 +128,11 @@ impl EhUploadWorker {
             }
             if !self
                 .repo
-                .eh_download_is_active(delivery.id, &delivery.status, self.config.send_archive)
+                .eh_download_is_active(
+                    delivery.id,
+                    &delivery.status,
+                    self.config.default_sends_archive(),
+                )
                 .await?
             {
                 continue;
@@ -176,7 +184,7 @@ impl EhUploadWorker {
                         job.id,
                         expected_started_at,
                         defer_delay_secs as i64,
-                        self.config.send_archive,
+                        self.config.default_sends_archive(),
                     )
                     .await
                 {
@@ -204,7 +212,7 @@ impl EhUploadWorker {
                     job.id,
                     expected_started_at,
                     defer_delay_secs as i64,
-                    self.config.send_archive,
+                    self.config.default_sends_archive(),
                 )
                 .await?
             {
@@ -228,7 +236,7 @@ impl EhUploadWorker {
                         job.id,
                         expected_started_at,
                         defer_delay_secs as i64,
-                        self.config.send_archive,
+                        self.config.default_sends_archive(),
                     )
                     .await?
                 {
@@ -263,7 +271,7 @@ impl EhUploadWorker {
                     expected_started_at,
                     &format!("{error:#}"),
                     self.config.max_retry_count,
-                    self.config.send_archive,
+                    self.config.default_sends_archive(),
                 )
                 .await
             {
@@ -279,7 +287,7 @@ impl EhUploadWorker {
                             job.id,
                             expected_started_at,
                             defer_delay_secs as i64,
-                            self.config.send_archive,
+                            self.config.default_sends_archive(),
                         )
                         .await
                     {
@@ -398,7 +406,7 @@ impl EhUploadWorker {
             let mut uploadable_image_indices = Vec::new();
             for (index, name) in archive.file_names().enumerate() {
                 let name = name?;
-                if !name.ends_with('/') && is_uploadable_zip_image_name(&name.to_lowercase()) {
+                if is_uploadable_zip_entry(&name) {
                     uploadable_image_indices.push(index);
                 }
             }
@@ -528,7 +536,7 @@ impl EhUploadWorker {
                 &page_url,
                 rewrite_data_json.as_deref(),
                 media_cids,
-                self.config.send_archive,
+                self.config.default_sends_archive(),
             )
             .await?;
 

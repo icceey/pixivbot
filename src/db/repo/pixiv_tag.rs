@@ -1,21 +1,9 @@
 use super::Repo;
 use crate::db::entities::subscriptions;
-use crate::db::types::TagFilter;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, NaiveDate};
+use chrono::{DateTime, NaiveDate};
 use pixiv_client::Illust;
-use sea_orm::{
-    sea_query::OnConflict, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult,
-    QueryFilter, Set, Statement, TransactionTrait,
-};
-
-#[derive(Debug, FromQueryResult)]
-pub struct TagSettings {
-    pub min_bookmarks: Option<i64>,
-    pub min_views: Option<i64>,
-    pub min_bookmark_rate: Option<f64>,
-    pub max_pages: Option<i64>,
-}
+use sea_orm::{ConnectionTrait, DbBackend, FromQueryResult, Statement, TransactionTrait};
 
 #[derive(Debug, Clone, FromQueryResult)]
 pub struct TagScan {
@@ -40,66 +28,6 @@ pub struct TagDelivery {
 }
 
 impl Repo {
-    pub async fn upsert_pixiv_tag_subscription(
-        &self,
-        chat_id: i64,
-        task_id: i32,
-        filter_tags: TagFilter,
-        settings: &TagSettings,
-    ) -> Result<()> {
-        let txn = self.db.begin().await?;
-        subscriptions::Entity::insert(subscriptions::ActiveModel {
-            chat_id: Set(chat_id),
-            task_id: Set(task_id),
-            filter_tags: Set(filter_tags),
-            created_at: Set(Local::now().naive_local()),
-            ..Default::default()
-        })
-        .on_conflict(
-            OnConflict::columns([subscriptions::Column::ChatId, subscriptions::Column::TaskId])
-                .update_column(subscriptions::Column::FilterTags)
-                .to_owned(),
-        )
-        .exec(&txn)
-        .await?;
-        let sub = subscriptions::Entity::find()
-            .filter(subscriptions::Column::ChatId.eq(chat_id))
-            .filter(subscriptions::Column::TaskId.eq(task_id))
-            .one(&txn)
-            .await?
-            .context("Tag subscription disappeared")?;
-        txn.execute(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT INTO pixiv_tag_settings(subscription_id, min_bookmarks, min_views, min_bookmark_rate, max_pages)
-             VALUES (?, ?, ?, ?, ?) ON CONFLICT(subscription_id) DO UPDATE SET
-             min_bookmarks=excluded.min_bookmarks, min_views=excluded.min_views,
-             min_bookmark_rate=excluded.min_bookmark_rate, max_pages=excluded.max_pages",
-            [
-                sub.id.into(),
-                settings.min_bookmarks.into(),
-                settings.min_views.into(),
-                settings.min_bookmark_rate.into(),
-                settings.max_pages.into(),
-            ],
-        ))
-        .await?;
-        txn.commit().await?;
-        Ok(())
-    }
-
-    pub async fn pixiv_tag_settings(&self, sub_id: i32) -> Result<Option<TagSettings>> {
-        Ok(
-            TagSettings::find_by_statement(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                "SELECT min_bookmarks, min_views, min_bookmark_rate, max_pages
-                 FROM pixiv_tag_settings WHERE subscription_id=?",
-                [sub_id.into()],
-            ))
-            .one(&self.db)
-            .await?,
-        )
-    }
-
     pub async fn pixiv_tag_scan(
         &self,
         task_id: i32,

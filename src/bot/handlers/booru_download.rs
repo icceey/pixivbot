@@ -1,4 +1,5 @@
 use super::download::sanitize_filename;
+use super::export::{DirectDeliveryRequest, DownloadOutputs};
 use crate::bot::link_handler::BooruPostRef;
 use crate::bot::notifier::ThrottledBot;
 use crate::bot::BotHandler;
@@ -42,6 +43,7 @@ impl BotHandler {
                 bot.clone(),
                 chat_id,
                 vec![BooruPostRef { site_name, post_id }],
+                None,
             )
             .await;
 
@@ -54,15 +56,28 @@ impl BotHandler {
         bot: ThrottledBot,
         chat_id: ChatId,
         refs: Vec<BooruPostRef>,
+        requested_outputs: Option<&DownloadOutputs>,
     ) -> ResponseResult<()> {
-        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        if let Some(requested) = requested_outputs {
+            if let Err(err) = requested.validate_for_static_count(refs.len()) {
+                bot.send_message(chat_id, format!("❌ {err}")).await?;
+                return Ok(());
+            }
+        }
+
+        let mut static_files: Vec<(PathBuf, String)> = Vec::new();
+        let mut non_static_files: Vec<(PathBuf, String)> = Vec::new();
         let mut titles: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
 
         for r in &refs {
             match self.download_booru_post(&r.site_name, r.post_id).await {
                 Ok((path, name, title)) => {
-                    files.push((path, name));
+                    if is_static_image_filename(&name) {
+                        static_files.push((path, name));
+                    } else {
+                        non_static_files.push((path, name));
+                    }
                     titles.push(title);
                 }
                 Err(e) => {
@@ -75,46 +90,39 @@ impl BotHandler {
             }
         }
 
-        if files.is_empty() {
+        if static_files.is_empty() && non_static_files.is_empty() {
             bot.send_message(chat_id, "❌ 下载失败").await?;
             return Ok(());
         }
 
-        let caption = build_booru_caption(&titles, &failed);
+        let caption_md = build_booru_caption(&titles, &failed);
+        let total_files = static_files.len() + non_static_files.len();
+        let zip_filename = format!(
+            "booru_{}_files_{}.zip",
+            total_files,
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        );
+        let telegraph_title = match titles.as_slice() {
+            [single] => single.clone(),
+            many => format!("Booru {} 个作品", many.len()),
+        };
+        let failed_plain =
+            (!failed.is_empty()).then(|| format!("⚠️ 部分文件下载失败：{}", failed.join(", ")));
 
-        if files.len() <= self.download_original_threshold as usize {
-            for (i, (path, name)) in files.iter().enumerate() {
-                let cap = if i == 0 { caption.as_str() } else { "" };
-                if let Err(e) = self.send_document(&bot, chat_id, path, name, cap).await {
-                    warn!("Failed to send booru document {}: {:#}", name, e);
-                }
-            }
-        } else {
-            match self.create_zip_file(&files).await {
-                Ok(zip_path) => {
-                    let zip_name = format!(
-                        "booru_{}_files_{}.zip",
-                        files.len(),
-                        chrono::Local::now().format("%Y%m%d_%H%M%S")
-                    );
-                    let send_result = self
-                        .send_document(&bot, chat_id, &zip_path, &zip_name, &caption)
-                        .await;
-                    if let Err(e) = tokio::fs::remove_file(&zip_path).await {
-                        warn!("Failed to remove temp ZIP file: {:#}", e);
-                    }
-                    if let Err(e) = send_result {
-                        warn!("Failed to send booru zip: {:#}", e);
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to create booru zip: {:#}", e);
-                    bot.send_message(chat_id, "❌ 打包失败").await?;
-                }
-            }
-        }
-
-        Ok(())
+        self.deliver_direct_downloads(
+            &bot,
+            chat_id,
+            DirectDeliveryRequest {
+                static_files: &static_files,
+                non_static_files: &non_static_files,
+                requested_outputs,
+                caption_md: &caption_md,
+                zip_filename: &zip_filename,
+                telegraph_title: &telegraph_title,
+                failed_plain: failed_plain.as_deref(),
+            },
+        )
+        .await
     }
 
     async fn download_booru_post(
@@ -178,6 +186,15 @@ impl BotHandler {
     }
 }
 
+fn is_static_image_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+}
+
 fn booru_post_image_urls(post: &booru_client::BooruPost) -> Vec<&str> {
     // Downloads prefer the original file; jpeg_url is the only fallback.
     // sample_url is a downscaled variant and preview_url is only a thumbnail.
@@ -203,7 +220,7 @@ fn build_booru_caption(titles: &[String], failed: &[String]) -> String {
     if !failed.is_empty() {
         s.push_str("\n⚠️ *部分文件下载失败*\n");
         for f in failed {
-            s.push_str(&format!("• `{}`\n", markdown::escape(f)));
+            s.push_str(&format!("• {}\n", markdown::code_inline(f)));
         }
     }
     s

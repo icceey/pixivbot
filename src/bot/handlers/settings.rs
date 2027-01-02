@@ -5,7 +5,7 @@ use crate::db::entities::chats;
 use crate::db::types::{TagEditMode, Tags};
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode};
-use teloxide::utils::markdown;
+use teloxide::utils::html;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -33,16 +33,20 @@ impl BotHandler {
                 let (message, keyboard) = build_settings_panel(&chat);
 
                 bot.send_message(chat_id, message)
-                    .parse_mode(ParseMode::MarkdownV2)
+                    .parse_mode(ParseMode::Html)
                     .reply_markup(keyboard)
                     .await?;
             }
             Ok(None) => {
-                bot.send_message(chat_id, "❌ 未找到聊天").await?;
+                bot.send_message(chat_id, "❌ 未找到聊天")
+                    .parse_mode(ParseMode::Html)
+                    .await?;
             }
             Err(e) => {
                 error!("Failed to get chat settings: {:#}", e);
-                bot.send_message(chat_id, "❌ 获取设置失败").await?;
+                bot.send_message(chat_id, "❌ 获取设置失败")
+                    .parse_mode(ParseMode::Html)
+                    .await?;
             }
         }
 
@@ -62,7 +66,7 @@ impl BotHandler {
 
                 match bot
                     .edit_message_text(chat_id, message_id, message)
-                    .parse_mode(ParseMode::MarkdownV2)
+                    .parse_mode(ParseMode::Html)
                     .reply_markup(keyboard)
                     .await
                 {
@@ -85,42 +89,40 @@ impl BotHandler {
 
 /// Build the settings panel message and inline keyboard
 fn build_settings_panel(chat: &chats::Model) -> (String, InlineKeyboardMarkup) {
-    // Build status text
     let blur_status = if chat.blur_sensitive_tags {
-        "*已启用*"
+        "<b>已启用</b>"
     } else {
-        "*已禁用*"
+        "<b>已禁用</b>"
     };
 
     let mention_status = if chat.allow_without_mention {
-        "*无需@响应*"
+        "<b>无需 @ 响应</b>"
     } else {
-        "*需要@响应*"
+        "<b>需要 @ 响应</b>"
     };
 
-    // Each source budget leaves room for Markdown escaping (up to 2x),
-    // the other list and panel labels within Telegram's 4096-character limit.
-    let sensitive_tags = markdown::escape(&tag_reference(&chat.sensitive_tags, 700));
-    let excluded_tags = markdown::escape(&tag_reference(&chat.excluded_tags, 700));
+    // Each escaped list budget keeps the full panel well under Telegram's 4096 UTF-16 limit.
+    let sensitive_tags = html_tag_reference(&chat.sensitive_tags, 1400);
+    let excluded_tags = html_tag_reference(&chat.excluded_tags, 1400);
 
     // 私聊时不显示群组命令响应设置（该设置只对群组有意义）
     let is_private = chat.r#type == "private";
 
     let message = if is_private {
         format!(
-            "⚙️ *聊天设置*\n\n\
-             🔒 敏感内容模糊: {}\n\
-             🏷 敏感标签: {}\n\
-             🚫 排除标签: {}",
+            "⚙️ <b>聊天设置</b>\n\n\
+             <blockquote>🔒 敏感内容模糊：{}\n\
+             🏷 敏感标签：{}\n\
+             🚫 排除标签：{}</blockquote>",
             blur_status, sensitive_tags, excluded_tags
         )
     } else {
         format!(
-            "⚙️ *聊天设置*\n\n\
-             🔒 敏感内容模糊: {}\n\
-             📢 群组命令响应: {}\n\
-             🏷 敏感标签: {}\n\
-             🚫 排除标签: {}",
+            "⚙️ <b>聊天设置</b>\n\n\
+             <blockquote>🔒 敏感内容模糊：{}\n\
+             📢 群组命令响应：{}\n\
+             🏷 敏感标签：{}\n\
+             🚫 排除标签：{}</blockquote>",
             blur_status, mention_status, sensitive_tags, excluded_tags
         )
     };
@@ -177,26 +179,30 @@ fn build_settings_panel(chat: &chats::Model) -> (String, InlineKeyboardMarkup) {
     (message, keyboard)
 }
 
-/// Bound display only, counting UTF-16 units conservatively for Telegram.
-/// Prompts use plain text; the Markdown panel escapes this text afterwards.
-fn tag_reference(tags: &Tags, budget: usize) -> String {
+/// Bound display only, counting UTF-16 units after HTML escaping for Telegram.
+fn html_tag_reference(tags: &Tags, max_utf16: usize) -> String {
     if tags.is_empty() {
         return "暂无标签".to_string();
     }
-    let text = tags.join(", ");
-    if text.encode_utf16().count() <= budget {
-        return text;
+    let raw = tags.join(", ");
+    let escaped = html::escape(&raw);
+    if escaped.encode_utf16().count() <= max_utf16 {
+        return escaped;
     }
     let suffix = "…（仅展示部分；实际操作使用完整列表）";
-    let limit = budget.saturating_sub(suffix.encode_utf16().count());
+    let limit = max_utf16.saturating_sub(suffix.encode_utf16().count());
     let mut units = 0;
-    let mut preview: String = text
-        .chars()
-        .take_while(|ch| {
-            units += ch.len_utf16();
-            units <= limit
-        })
-        .collect();
+    let mut preview = String::new();
+    let mut buf = [0u8; 4];
+    for ch in raw.chars() {
+        let piece = html::escape(ch.encode_utf8(&mut buf));
+        let piece_units = piece.encode_utf16().count();
+        if units + piece_units > limit {
+            break;
+        }
+        units += piece_units;
+        preview.push_str(&piece);
+    }
     preview.push_str(suffix);
     preview
 }
@@ -217,7 +223,7 @@ async fn current_tag_reference(
     } else {
         chat.excluded_tags
     };
-    Ok(tag_reference(&tags, 3000))
+    Ok(html_tag_reference(&tags, 3000))
 }
 
 /// Parse tags from user input (comma-separated, supports both , and ，)
@@ -394,10 +400,19 @@ pub async fn handle_settings_callback(
                 vec![button("追加", "append"), button("删减", "remove")],
                 vec![button("覆盖", "replace"), button("清空", "clear")],
             ]);
-            let result = bot.send_message(chat_id, format!(
-                "{}，请在3分钟内选择{}的操作模式：追加 / 删减 / 覆盖 / 清空。发送 /cancel 取消。\n\n当前标签：{}",
-                q.from.first_name, tag_type, reference,
-            )).reply_markup(keyboard).await;
+            let result = bot
+                .send_message(
+                    chat_id,
+                    format!(
+                        "{}，请在 3 分钟内选择<b>{}</b>的操作模式（发送 <code>/cancel</code> 取消）：\n\n<blockquote>当前标签：{}</blockquote>",
+                        html::escape(&q.from.first_name),
+                        tag_type,
+                        reference,
+                    ),
+                )
+                .parse_mode(ParseMode::Html)
+                .reply_markup(keyboard)
+                .await;
             match result {
                 Ok(prompt) => {
                     if let Some(state) = storage
@@ -484,6 +499,7 @@ pub async fn handle_settings_callback(
                     }
                 };
                 bot.edit_message_text(chat_id, message_id, text)
+                    .parse_mode(ParseMode::Html)
                     .reply_markup(InlineKeyboardMarkup::default())
                     .await?;
                 if command == "confirm" {
@@ -530,7 +546,7 @@ pub async fn handle_settings_callback(
             let (prompt, keyboard) = if clearing {
                 (
                     format!(
-                        "确认清空{tag_type}？请在3分钟内确认，或取消。\n\n当前标签：{reference}"
+                        "确认清空<b>{tag_type}</b>？请在 3 分钟内确认或取消。\n\n<blockquote>当前标签：{reference}</blockquote>"
                     ),
                     InlineKeyboardMarkup::new(vec![vec![
                         InlineKeyboardButton::callback(
@@ -544,12 +560,23 @@ pub async fn handle_settings_callback(
                     ]]),
                 )
             } else {
-                (format!("{}，{}（{}）。请在3分钟内发送标签，用英文或中文逗号分隔。空输入不会清空列表。\n\n当前标签：{}",
-                    q.from.first_name, description, tag_type, reference),
-                 InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback("取消", format!("settings:cancel:{session_id}:input"))]]))
+                (
+                    format!(
+                        "{}，{}（<b>{}</b>）。请在 3 分钟内发送标签，用英文或中文逗号分隔（空输入不会清空列表）。\n\n<blockquote>当前标签：{}</blockquote>",
+                        html::escape(&q.from.first_name),
+                        description,
+                        tag_type,
+                        reference
+                    ),
+                    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+                        "取消",
+                        format!("settings:cancel:{session_id}:input"),
+                    )]]),
+                )
             };
             let result = bot
                 .edit_message_text(chat_id, message_id, prompt)
+                .parse_mode(ParseMode::Html)
                 .reply_markup(keyboard)
                 .await;
             match result {
@@ -689,8 +716,9 @@ pub async fn handle_settings_input(
             } else {
                 "排除标签"
             };
-            let list = tag_reference(&tags, 3000);
-            bot.send_message(chat_id, format!("✅ {}已更新: {}", tag_type, list))
+            let list = html_tag_reference(&tags, 3000);
+            bot.send_message(chat_id, format!("✅ <b>{tag_type}</b>已更新：{list}"))
+                .parse_mode(ParseMode::Html)
                 .await?;
             handler
                 .refresh_settings_panel(bot, chat_id, state.settings_message_id)
@@ -699,6 +727,7 @@ pub async fn handle_settings_input(
         Err(e) => {
             error!("Failed to edit chat tags: {:#}", e);
             bot.send_message(chat_id, "❌ 更新设置失败，请重新打开设置后重试")
+                .parse_mode(ParseMode::Html)
                 .await?;
         }
     }

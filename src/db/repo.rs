@@ -17,7 +17,9 @@ mod pixiv_push;
 pub mod pixiv_tag;
 mod stats;
 mod subscriptions;
+pub use subscriptions::SubscriptionCollisionError;
 mod tasks;
+pub mod telegraph_rewrites;
 mod users;
 
 pub struct Repo {
@@ -99,7 +101,13 @@ mod tests {
             .unwrap();
 
         let sub = repo
-            .upsert_subscription(old_chat_id, task.id, crate::db::types::TagFilter::default())
+            .upsert_subscription(
+                old_chat_id,
+                task.id,
+                crate::db::types::TagFilter::default(),
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
 

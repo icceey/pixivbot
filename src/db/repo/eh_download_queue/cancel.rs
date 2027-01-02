@@ -76,19 +76,15 @@ impl Repo {
         .await
     }
 
-    /// Delete an EH subscription and cancel/prune its deliveries while holding
-    /// that subscription's chat lock.
+    /// Delete an EH subscription scoped to `chat_id` and cancel/prune its deliveries
+    /// while holding that chat's lock. Returns `Ok(false)` when no matching subscription
+    /// exists in `chat_id`.
     pub async fn delete_eh_subscription_and_cancel_queue(
         &self,
+        chat_id: i64,
         subscription_id: i32,
         send_archive: bool,
-    ) -> Result<()> {
-        let subscription = subscriptions::Entity::find_by_id(subscription_id)
-            .one(&self.db)
-            .await
-            .context("Failed to load EH subscription before cancellation")?
-            .context("EH subscription disappeared before cancellation")?;
-        let chat_id = subscription.chat_id;
+    ) -> Result<bool> {
         let _guard = EH_CHAT_LOCKS.lock_chat(chat_id).await;
         retry_on_sqlite_lock(|| async {
             let txn = self
@@ -96,15 +92,16 @@ impl Repo {
                 .begin()
                 .await
                 .context("Failed to begin EH subscription deletion transaction")?;
-            let result: Result<()> = async {
-                let deleted = subscriptions::Entity::delete_by_id(subscription_id)
+            let result: Result<bool> = async {
+                let deleted = subscriptions::Entity::delete_many()
+                    .filter(subscriptions::Column::Id.eq(subscription_id))
+                    .filter(subscriptions::Column::ChatId.eq(chat_id))
                     .exec(&txn)
                     .await
                     .context("Failed to delete EH subscription")?;
-                anyhow::ensure!(
-                    deleted.rows_affected == 1,
-                    "EH subscription disappeared during cancellation"
-                );
+                if deleted.rows_affected == 0 {
+                    return Ok(false);
+                }
                 self.cancel_eh_subscription_queue_entries_in_txn(
                     &txn,
                     subscription_id,
@@ -112,14 +109,15 @@ impl Repo {
                     send_archive,
                 )
                 .await?;
-                Ok(())
+                Ok(true)
             }
             .await;
             match result {
-                Ok(()) => txn
+                Ok(deleted) => txn
                     .commit()
                     .await
-                    .context("Failed to commit EH subscription deletion transaction"),
+                    .context("Failed to commit EH subscription deletion transaction")
+                    .map(|()| deleted),
                 Err(error) => {
                     txn.rollback()
                         .await
@@ -156,8 +154,12 @@ impl Repo {
             }
         }
         for job_id in affected_job_ids {
-            self.recompute_eh_job_telegraph_requirement_in_txn(txn, job_id)
-                .await?;
+            self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
+                txn,
+                job_id,
+                send_archive,
+            )
+            .await?;
             self.evaluate_eh_job_liveness_in_txn(txn, job_id, send_archive)
                 .await?;
         }
@@ -187,6 +189,14 @@ impl Repo {
             let remaining_telegraph_ids = format_subscription_ids(&telegraph_ids);
             let canceled = remaining_ids.is_none();
             let telegraph_still_required = remaining_telegraph_ids.is_some();
+            let updated_delivery_modes = if telegraph_still_required {
+                row.delivery_modes.clone()
+            } else {
+                row.parsed_delivery_modes()
+                    .map(|modes| modes.without_telegraph().to_json())
+                    .transpose()
+                    .context("Failed to serialize EH delivery modes after telegraph cancel")?
+            };
             let new_status = if canceled && is_active_subscription_queue_status(&row.status) {
                 STATUS_CANCELED
             } else {
@@ -198,6 +208,7 @@ impl Repo {
                     telegraph_subscription_ids: Set(remaining_telegraph_ids),
                     status: Set(new_status.to_string()),
                     telegraph: Set(telegraph_still_required),
+                    delivery_modes: Set(updated_delivery_modes),
                     ..Default::default()
                 })
                 .filter(eh_download_queue::Column::Id.eq(row.id))
@@ -209,6 +220,10 @@ impl Repo {
                 .filter(telegraph_subscription_ids_filter(
                     row.telegraph_subscription_ids.clone(),
                 ))
+                .filter(match row.delivery_modes.as_deref() {
+                    Some(modes) => eh_download_queue::Column::DeliveryModes.eq(modes),
+                    None => eh_download_queue::Column::DeliveryModes.is_null(),
+                })
                 .exec(txn)
                 .await
                 .context("Failed to cancel eh subscription queue entry")?;
@@ -302,7 +317,9 @@ impl Repo {
                             telegraph_subscription_ids: Set(None),
                             telegraph_url: Set(None),
                             archive_sent_at: Set(None),
+                            media_sent_at: Set(None),
                             telegraph_sent_at: Set(None),
+                            delivery_modes: Set(None),
                             telegraph_rewrite_data: Set(None),
                             telegraph_rewrite_status: Set(None),
                             telegraph_rewrite_after: Set(None),
@@ -326,8 +343,12 @@ impl Repo {
                         .context("Failed to soft-cancel inactive EH download")?;
                     if result.rows_affected == 1 {
                         if let Some(job_id) = row.job_id {
-                            self.recompute_eh_job_telegraph_requirement_in_txn(&txn, job_id)
-                                .await?;
+                            self.recompute_eh_job_telegraph_requirement_with_policy_in_txn(
+                                &txn,
+                                job_id,
+                                send_archive,
+                            )
+                            .await?;
                             self.evaluate_eh_job_liveness_in_txn(&txn, job_id, send_archive)
                                 .await?;
                         }

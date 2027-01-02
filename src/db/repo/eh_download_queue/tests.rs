@@ -68,6 +68,7 @@ async fn seed_publishing_archive_delivery(
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -283,14 +284,14 @@ async fn cancel_one_shared_delivery_preserves_remaining_job_ownership() {
     let variant = EhGalleryVariant::archive("1280x");
     let canceled = repo
         .enqueue_eh_subscription_download(
-            -100, 123, 700, "tok", "Title", true, &variant, None, true,
+            -100, 123, 700, "tok", "Title", true, &variant, None, true, None,
         )
         .await
         .unwrap()
         .expect("delivery should be enqueued");
     let sibling = repo
         .enqueue_eh_subscription_download(
-            -200, 456, 700, "tok", "Title", false, &variant, None, true,
+            -200, 456, 700, "tok", "Title", false, &variant, None, true, None,
         )
         .await
         .unwrap()
@@ -354,6 +355,7 @@ async fn test_cancel_subscription_queue_entries_cancels_only_active_subscription
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -371,6 +373,7 @@ async fn test_cancel_subscription_queue_entries_cancels_only_active_subscription
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -386,6 +389,7 @@ async fn test_cancel_subscription_queue_entries_cancels_only_active_subscription
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -402,6 +406,7 @@ async fn test_cancel_subscription_queue_entries_cancels_only_active_subscription
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -466,6 +471,7 @@ async fn publish_selector_reaches_ready_rows_behind_blocked_backlog() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -483,6 +489,7 @@ async fn publish_selector_reaches_ready_rows_behind_blocked_backlog() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -509,6 +516,7 @@ async fn publish_selector_reaches_ready_rows_behind_blocked_backlog() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -558,6 +566,7 @@ async fn test_publish_selector_keeps_one_in_flight_delivery_per_chat() {
                 &EhGalleryVariant::archive("1280x"),
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()
@@ -656,6 +665,7 @@ async fn test_cleanup_eh_cache_orphans_aborts_orphan_upload_state_before_removal
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -788,6 +798,7 @@ async fn test_publish_markers_survive_delivery_retry_and_marker_safe_reenqueue()
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -857,6 +868,7 @@ async fn test_publish_markers_survive_delivery_retry_and_marker_safe_reenqueue()
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -880,6 +892,7 @@ async fn test_deferred_item_not_claimable_before_delay_expires() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -922,6 +935,7 @@ async fn test_main_download_claim_prioritizes_recent_fifo_then_old_lifo() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -937,6 +951,7 @@ async fn test_main_download_claim_prioritizes_recent_fifo_then_old_lifo() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -952,6 +967,7 @@ async fn test_main_download_claim_prioritizes_recent_fifo_then_old_lifo() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -967,6 +983,7 @@ async fn test_main_download_claim_prioritizes_recent_fifo_then_old_lifo() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -982,6 +999,7 @@ async fn test_main_download_claim_prioritizes_recent_fifo_then_old_lifo() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -997,6 +1015,7 @@ async fn test_main_download_claim_prioritizes_recent_fifo_then_old_lifo() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1012,6 +1031,7 @@ async fn test_main_download_claim_prioritizes_recent_fifo_then_old_lifo() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1104,6 +1124,7 @@ async fn test_background_download_lifecycle_success_retry_and_stale_reset() {
             &EhGalleryVariant::archive("1280x"),
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -1270,6 +1291,7 @@ async fn disable_telegraph_without_token_downgrades_only_unuploaded_jobs() {
                 &EhGalleryVariant::archive("1280x"),
                 None,
                 true,
+                None,
             )
             .await
             .unwrap()
@@ -1378,6 +1400,7 @@ async fn shared_enqueue_is_atomic_across_job_and_delivery_unique_constraints() {
             &variant,
             None,
             true,
+            None,
         ),
         repo.enqueue_eh_download(
             -200,
@@ -1389,6 +1412,7 @@ async fn shared_enqueue_is_atomic_across_job_and_delivery_unique_constraints() {
             &variant,
             None,
             true,
+            None,
         ),
         repo.enqueue_eh_download(
             -100,
@@ -1399,7 +1423,8 @@ async fn shared_enqueue_is_atomic_across_job_and_delivery_unique_constraints() {
             SOURCE_DIRECT,
             &variant,
             None,
-            true
+            true,
+            None,
         ),
     );
     let first = first.unwrap().expect("delivery should be enqueued");

@@ -67,6 +67,17 @@ impl BooruSiteRegistry {
         self.sites.values()
     }
 
+    /// Configured site names sorted case-insensitively for deterministic display.
+    pub fn site_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .sites
+            .values()
+            .map(|site| site.config.name.clone())
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sites.is_empty()
     }

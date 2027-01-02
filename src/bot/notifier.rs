@@ -1,5 +1,6 @@
 use crate::pixiv::downloader::Downloader;
 use crate::utils::caption::MAX_PER_GROUP;
+use std::path::PathBuf;
 use std::sync::Arc;
 use teloxide::adaptors::Throttle;
 use teloxide::prelude::*;
@@ -39,6 +40,7 @@ impl Notifier {
     }
 
     /// 发送多张图片（共享文案）
+    #[allow(clippy::too_many_arguments)]
     pub async fn notify_with_images(
         &self,
         chat_id: ChatId,
@@ -47,6 +49,7 @@ impl Notifier {
         has_spoiler: bool,
         download_config: &DownloadButtonConfig,
         continuation_numbering: Option<ContinuationNumbering>,
+        silent_first_batch: bool,
     ) -> BatchSendResult {
         self.process_batch_send(
             chat_id,
@@ -55,6 +58,28 @@ impl Notifier {
             has_spoiler,
             download_config,
             continuation_numbering,
+            silent_first_batch,
+        )
+        .await
+    }
+
+    /// 发送本地多张图片（共享文案；单图走 sendPhoto，多图按 10 张分批走 sendMediaGroup）
+    pub async fn notify_with_local_images(
+        &self,
+        chat_id: ChatId,
+        local_paths: &[PathBuf],
+        caption: Option<&str>,
+        has_spoiler: bool,
+        silent_first_batch: bool,
+    ) -> BatchSendResult {
+        self.send_local_media_batches(
+            chat_id,
+            local_paths,
+            CaptionStrategy::Shared(caption),
+            has_spoiler,
+            &DownloadButtonConfig::default(),
+            None,
+            silent_first_batch,
         )
         .await
     }
@@ -78,6 +103,7 @@ impl Notifier {
             has_spoiler,
             &DownloadButtonConfig::default(),
             None,
+            false,
         )
         .await
     }

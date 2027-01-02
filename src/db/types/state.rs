@@ -8,7 +8,6 @@ pub enum SubscriptionState {
     Author(AuthorState),
     Ranking(RankingState),
     BooruTag(BooruTagState),
-    BooruPool(BooruPoolState),
     BooruRanking(BooruRankingState),
     EhTag(EhTagState),
 }
@@ -165,18 +164,6 @@ impl BooruTagState {
     }
 }
 
-/// State for booru pool subscriptions.
-///
-/// Tracks which posts in the pool have been sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BooruPoolState {
-    /// Set of post IDs that have already been pushed
-    pub pushed_post_ids: Vec<u64>,
-    /// Retry count for failed pushes
-    #[serde(default)]
-    pub retry_count: u8,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BooruRankingState {
     pub pushed_ids: Vec<u64>,
@@ -238,6 +225,24 @@ pub struct EhPendingGallery {
     pub posted: i64,
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filecount: Option<u32>,
+}
+
+impl EhPendingGallery {
+    /// Known gallery page count, falling back to the second field of
+    /// `source_fingerprint` (`{posted}|{filecount}|{filesize}|{expunged}`)
+    /// for backlog entries persisted before `filecount` was stored explicitly.
+    pub fn effective_filecount(&self) -> Option<u32> {
+        self.filecount.or_else(|| {
+            self.fingerprint
+                .as_deref()?
+                .split('|')
+                .nth(1)?
+                .parse::<u32>()
+                .ok()
+        })
+    }
 }
 
 impl EhTagState {

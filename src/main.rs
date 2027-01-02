@@ -9,7 +9,7 @@ mod utils;
 
 use crate::booru::BooruSiteRegistry;
 use crate::bot::notifier::{Notifier, ThrottledBot};
-use crate::config::Config;
+use crate::config::{Config, MultiDelivery};
 use crate::db::repo::Repo;
 use crate::pixiv::client::PixivClient;
 use anyhow::Result;
@@ -39,23 +39,36 @@ struct TelegraphRuntime {
     client: Option<Arc<TelegraphClient>>,
     eh_image_uploader: Option<Arc<dyn ImageUploader>>,
     eh_startup_abort_uploader: Option<Arc<dyn ImageUploader>>,
-    eh_rewrite_config: Option<IpfS3PreviewRewriteConfig>,
+    rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     publisher: Option<TelegraphPublisher>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = Config::load()?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "migrate-config") {
+        return config::migrate_cli::run(&args[2..]);
+    }
+
+    let (config, config_warnings) = Config::load()?;
     let _log_guard = init_logging(&config)?;
 
     info!("Starting PixivBot...");
     info!("Logs are written to: {}", config.logging.dir);
+    for warning in &config_warnings {
+        warn!("{warning}");
+    }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     spawn_shutdown_signal_listener(shutdown_tx);
 
     let db = db::establish_connection(&config.database.url).await?;
     info!("Database connection established");
+    if let Some(backup_path) =
+        db::backup::backup_sqlite_before_v1_migration(&config.database.url, &db).await?
+    {
+        info!("✅ Pre-v1 SQLite backup saved to {}", backup_path.display());
+    }
     migration::Migrator::up(&db, None).await?;
     info!("✅ Database migrations completed");
 
@@ -63,9 +76,22 @@ async fn main() -> Result<()> {
     repo.ping().await?;
     info!("✅ Database ping successful");
 
-    let mut pixiv_client = PixivClient::new(config.pixiv.clone())?;
-    pixiv_client.login().await?;
-    info!("✅ Pixiv client initialized");
+    let pixiv_client = if config.pixiv.is_enabled() {
+        let token = config
+            .pixiv
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .expect("PixivConfig::is_enabled ensures non-empty refresh_token")
+            .to_string();
+        let mut client = PixivClient::new(token)?;
+        client.login().await?;
+        info!("✅ Pixiv client initialized");
+        Some(client)
+    } else {
+        info!("Pixiv channel disabled, skipping Pixiv login and engines");
+        None
+    };
 
     let cache_manager = cache::FileCacheManager::new(
         &config.scheduler.cache_dir,
@@ -108,7 +134,6 @@ async fn main() -> Result<()> {
     }
 
     let collection_wakeup = Arc::new(tokio::sync::Notify::new());
-    let has_telegraph = telegraph.publisher.is_some();
     let collection_engine = scheduler::CollectionEngine::new(scheduler::CollectionEngineConfig {
         repo: Arc::clone(&repo),
         bot: bot.clone(),
@@ -116,22 +141,23 @@ async fn main() -> Result<()> {
         downloader,
         booru_registry: Arc::clone(&booru_registry),
         telegraph: telegraph.publisher.clone(),
-        max_retry_count: config.collection_max_retry_count(),
+        rewrite_config: telegraph.rewrite_config.clone(),
+        max_retry_count: config.scheduler.export_max_retry_count,
         wakeup: Arc::clone(&collection_wakeup),
     });
     collection_engine.recover().await?;
 
     let mut tasks = Vec::new();
     if !*shutdown_rx.borrow() {
-        spawn_pixiv_and_booru_engines(
+        tasks.extend(spawn_pixiv_and_booru_engines(
             &config,
             &repo,
-            &pixiv_client,
+            pixiv_client.as_ref(),
             &notifier,
             &booru_registry,
+            &telegraph,
             &shutdown_rx,
-            &mut tasks,
-        );
+        ));
         if let Some(ref client) = eh_client {
             spawn_eh_workers(
                 &config,
@@ -153,6 +179,24 @@ async fn main() -> Result<()> {
         ));
         info!("✅ Collection export engine initialized");
 
+        if let (Some(tc), Some(_)) = (telegraph.client.as_ref(), telegraph.rewrite_config.as_ref())
+        {
+            let worker = scheduler::TelegraphRewriteWorker::new(
+                Arc::clone(&repo),
+                Arc::clone(tc),
+                config.scheduler.tick_interval_sec,
+                config.scheduler.export_max_retry_count,
+            );
+            let rx = shutdown_rx.clone();
+            tasks.push((
+                "telegraph_rewrite_worker",
+                tokio::spawn(async move { worker.run(rx).await }),
+            ));
+            info!("✅ Telegraph rewrite worker initialized");
+        } else {
+            info!("Telegraph rewrite worker disabled (no preview gateway rewrite config)");
+        }
+
         info!("🤖 Starting Telegram Bot...");
         let bot_handler = bot::BotHandler::new(bot::BotHandlerConfig {
             repo: Arc::clone(&repo),
@@ -161,15 +205,15 @@ async fn main() -> Result<()> {
             default_sensitive_tags: config.content.sensitive_tags.clone(),
             owner_id: config.telegram.owner_id,
             is_public_mode: config.telegram.bot_mode.is_public(),
-            image_size: config.content.image_size.to_pixiv_image_size(),
-            download_original_threshold: config.content.download_threshold(),
+            image_size: config.pixiv.image_size.to_pixiv_image_size(),
             require_mention_in_group: config.telegram.require_mention_in_group,
             cache_dir: config.scheduler.cache_dir.clone(),
             log_dir: config.logging.dir.clone(),
             booru_registry,
             eh_client,
             eh_config: Arc::new(config.ehentai.clone()),
-            has_telegraph,
+            telegraph: telegraph.publisher,
+            rewrite_config: telegraph.rewrite_config,
             collection_wakeup,
         });
         let bot_shutdown = shutdown_rx.clone();
@@ -343,14 +387,9 @@ async fn init_telegraph_and_uploader(
     config: &Config,
     eh_enabled: bool,
 ) -> Result<TelegraphRuntime> {
-    let client = if let Some(token) = config.telegraph_access_token() {
-        if config.uses_legacy_eh_telegraph_token() {
-            warn!(
-                "Using legacy ehentai.telegraph_access_token; consider moving it to [telegraph].access_token"
-            );
-        }
+    let client = if let Some(token) = config.telegraph.access_token() {
         Some(Arc::new(TelegraphClient::new(token.to_string())))
-    } else if config.should_auto_create_telegraph_account() {
+    } else if config.telegraph.auto_create_account {
         match TelegraphClient::create_account("PixivBot", Some("PixivBot"), None).await {
             Ok(client) => {
                 info!("✅ Telegraph account auto-created for this process");
@@ -368,7 +407,20 @@ async fn init_telegraph_and_uploader(
         None
     };
 
-    let eh_rewrite_config = config.image_upload.ipfs3_preview_rewrite_config();
+    if client.is_none()
+        && ((eh_enabled && config.ehentai.default_uploads_telegraph())
+            || (config.pixiv.is_enabled()
+                && config
+                    .pixiv
+                    .default_multi
+                    .contains(&MultiDelivery::Telegraph)))
+    {
+        warn!(
+            "A configured channel includes \"telegraph\" in default_multi, but Telegraph is disabled; configure [telegraph].access_token or [telegraph].auto_create_account = true"
+        );
+    }
+
+    let rewrite_config = config.image_upload.ipfs3_preview_rewrite_config();
     let is_multipart_provider = matches!(
         config.image_upload.provider,
         ImageUploadProvider::S3 | ImageUploadProvider::IpfS3
@@ -401,7 +453,7 @@ async fn init_telegraph_and_uploader(
         client,
         eh_image_uploader,
         eh_startup_abort_uploader,
-        eh_rewrite_config,
+        rewrite_config,
         publisher,
     })
 }
@@ -412,13 +464,11 @@ async fn init_telegraph_and_uploader(
 async fn recover_eh_startup_state(config: &Config, repo: &Repo, telegraph: &TelegraphRuntime) {
     let eh_cache_dir = Path::new(&config.scheduler.cache_dir).join("eh_cache");
     let abort_uploader = telegraph.eh_startup_abort_uploader.as_deref();
+    let sends_archive = config.ehentai.default_sends_archive();
     if let Err(e) = repo.reset_stale_eh_shared_work().await {
         warn!("Failed to reset stale shared EH work: {:#}", e);
     }
-    if let Err(e) = repo
-        .reconcile_eh_shared_job_liveness(config.ehentai.send_archive)
-        .await
-    {
+    if let Err(e) = repo.reconcile_eh_shared_job_liveness(sends_archive).await {
         warn!("Failed to reconcile shared EH job liveness: {:#}", e);
     }
     if let Err(e) = repo
@@ -428,7 +478,7 @@ async fn recover_eh_startup_state(config: &Config, repo: &Repo, telegraph: &Tele
         warn!("Failed to hand off legacy EH archive families: {:#}", e);
     }
     if let Err(e) = repo
-        .cleanup_eh_cache_orphans(&eh_cache_dir, abort_uploader, config.ehentai.send_archive)
+        .cleanup_eh_cache_orphans(&eh_cache_dir, abort_uploader, sends_archive)
         .await
     {
         warn!(
@@ -440,7 +490,7 @@ async fn recover_eh_startup_state(config: &Config, repo: &Repo, telegraph: &Tele
         repo,
         abort_uploader,
         config.ehentai.download_poll_interval_sec.max(10) as i64,
-        config.ehentai.send_archive,
+        sends_archive,
     )
     .await
     {
@@ -475,66 +525,81 @@ async fn recover_eh_startup_state(config: &Config, repo: &Repo, telegraph: &Tele
 fn spawn_pixiv_and_booru_engines(
     config: &Config,
     repo: &Arc<Repo>,
-    pixiv_client: &PixivClient,
+    pixiv_client: Option<&PixivClient>,
     notifier: &Notifier,
     booru_registry: &Arc<BooruSiteRegistry>,
+    telegraph: &TelegraphRuntime,
     shutdown_rx: &watch::Receiver<bool>,
-    tasks: &mut Vec<ManagedTask>,
-) {
+) -> Vec<ManagedTask> {
+    let mut tasks = Vec::new();
     let scheduler_config = &config.scheduler;
-    let image_size = config.content.image_size.to_pixiv_image_size();
 
-    let author_engine = scheduler::AuthorEngine::new(scheduler::AuthorEngineConfig {
-        repo: Arc::clone(repo),
-        pixiv_client: pixiv_client.clone(),
-        notifier: notifier.clone(),
-        tick_interval_sec: scheduler_config.tick_interval_sec,
-        min_task_interval_sec: scheduler_config.min_task_interval_sec,
-        max_task_interval_sec: scheduler_config.max_task_interval_sec,
-        max_retry_count: scheduler_config.max_retry_count,
-        image_size,
-    });
-    let ranking_engine = scheduler::RankingEngine::new(
-        Arc::clone(repo),
-        pixiv_client.clone(),
-        notifier.clone(),
-        scheduler_config.ranking_execution_time.clone(),
-        image_size,
-    );
-    let pixiv_tag_engine = scheduler::PixivTagEngine::new(
-        Arc::clone(repo),
-        pixiv_client.clone(),
-        notifier.clone(),
-        scheduler_config,
-        image_size,
-    );
-    let name_update_engine = scheduler::NameUpdateEngine::new(
-        Arc::clone(repo),
-        pixiv_client.clone(),
-        scheduler_config.author_name_update_time.clone(),
-    );
-    info!("✅ Author, Ranking, Pixiv Tag, and Name Update engines initialized");
+    if let Some(pixiv_client) = pixiv_client {
+        let pixiv_config = &config.pixiv;
 
-    let author_shutdown = shutdown_rx.clone();
-    tasks.push((
-        "author_engine",
-        tokio::spawn(async move { author_engine.run(author_shutdown).await }),
-    ));
-    let ranking_shutdown = shutdown_rx.clone();
-    tasks.push((
-        "ranking_engine",
-        tokio::spawn(async move { ranking_engine.run(ranking_shutdown).await }),
-    ));
-    let name_shutdown = shutdown_rx.clone();
-    tasks.push((
-        "name_update_engine",
-        tokio::spawn(async move { name_update_engine.run(name_shutdown).await }),
-    ));
-    let tag_shutdown = shutdown_rx.clone();
-    tasks.push((
-        "pixiv_tag_engine",
-        tokio::spawn(async move { pixiv_tag_engine.run(tag_shutdown).await }),
-    ));
+        let author_engine = scheduler::AuthorEngine::new(scheduler::AuthorEngineConfig {
+            repo: Arc::clone(repo),
+            pixiv_client: pixiv_client.clone(),
+            notifier: notifier.clone(),
+            tick_interval_sec: scheduler_config.tick_interval_sec,
+            min_task_interval_sec: pixiv_config.min_interval_sec,
+            max_task_interval_sec: pixiv_config.max_interval_sec,
+            max_retry_count: scheduler_config.max_retry_count,
+            image_size: pixiv_config.image_size,
+            default_single: pixiv_config.default_single.clone(),
+            default_multi: pixiv_config.default_multi.clone(),
+            telegraph: telegraph.publisher.clone(),
+            rewrite_config: telegraph.rewrite_config.clone(),
+        });
+        let ranking_engine = scheduler::RankingEngine::new(scheduler::RankingEngineConfig {
+            repo: Arc::clone(repo),
+            pixiv_client: pixiv_client.clone(),
+            notifier: notifier.clone(),
+            execution_time: pixiv_config.ranking_execution_time.clone(),
+            image_size: pixiv_config.image_size,
+            default_single: pixiv_config.default_single.clone(),
+            default_multi: pixiv_config.default_multi.clone(),
+            telegraph: telegraph.publisher.clone(),
+            rewrite_config: telegraph.rewrite_config.clone(),
+        });
+        let pixiv_tag_engine = scheduler::PixivTagEngine::new(
+            Arc::clone(repo),
+            pixiv_client.clone(),
+            notifier.clone(),
+            scheduler_config.tick_interval_sec,
+            scheduler_config.max_retry_count,
+            pixiv_config,
+            telegraph.publisher.clone(),
+            telegraph.rewrite_config.clone(),
+        );
+        let name_update_engine = scheduler::NameUpdateEngine::new(
+            Arc::clone(repo),
+            pixiv_client.clone(),
+            pixiv_config.author_name_update_time.clone(),
+        );
+        info!("✅ Author, Ranking, Pixiv Tag, and Name Update engines initialized");
+
+        let author_shutdown = shutdown_rx.clone();
+        tasks.push((
+            "author_engine",
+            tokio::spawn(async move { author_engine.run(author_shutdown).await }),
+        ));
+        let ranking_shutdown = shutdown_rx.clone();
+        tasks.push((
+            "ranking_engine",
+            tokio::spawn(async move { ranking_engine.run(ranking_shutdown).await }),
+        ));
+        let name_shutdown = shutdown_rx.clone();
+        tasks.push((
+            "name_update_engine",
+            tokio::spawn(async move { name_update_engine.run(name_shutdown).await }),
+        ));
+        let tag_shutdown = shutdown_rx.clone();
+        tasks.push((
+            "pixiv_tag_engine",
+            tokio::spawn(async move { pixiv_tag_engine.run(tag_shutdown).await }),
+        ));
+    }
 
     if !booru_registry.is_empty() {
         let booru_engine = scheduler::BooruEngine::new(
@@ -557,6 +622,8 @@ fn spawn_pixiv_and_booru_engines(
     } else {
         info!("No booru sites configured, skipping booru engine");
     }
+
+    tasks
 }
 
 fn spawn_eh_workers(
@@ -570,7 +637,7 @@ fn spawn_eh_workers(
 ) {
     let eh_cache_dir = PathBuf::from(&config.scheduler.cache_dir);
     let eh_config = Arc::new(config.ehentai.clone());
-    let rewrite_enabled = telegraph.client.is_some() && telegraph.eh_rewrite_config.is_some();
+    let rewrite_enabled = telegraph.client.is_some() && telegraph.rewrite_config.is_some();
 
     let eh_engine = scheduler::EhEngine::new(
         Arc::clone(repo),
@@ -630,7 +697,7 @@ fn spawn_eh_workers(
             Arc::clone(tc),
             Arc::clone(uploader),
             telegraph.eh_startup_abort_uploader.clone(),
-            telegraph.eh_rewrite_config.clone(),
+            telegraph.rewrite_config.clone(),
             Arc::clone(&eh_config),
         );
         info!("✅ E-Hentai upload worker initialized");
@@ -648,7 +715,7 @@ fn spawn_eh_workers(
         notifier.clone(),
         Arc::clone(eh_client),
         if rewrite_enabled {
-            telegraph.eh_rewrite_config.as_ref().map(|r| r.delay_sec)
+            telegraph.rewrite_config.as_ref().map(|r| r.delay_sec)
         } else {
             None
         },
@@ -666,7 +733,7 @@ fn spawn_eh_workers(
             let worker = scheduler::EhTelegraphRewriteWorker::new(
                 Arc::clone(repo),
                 Arc::clone(tc),
-                config.ehentai.send_archive,
+                config.ehentai.default_sends_archive(),
                 eh_config,
             );
             info!("✅ E-Hentai Telegraph rewrite worker initialized");

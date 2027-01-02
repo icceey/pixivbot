@@ -24,6 +24,7 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
             &variant,
             Some(fingerprint),
             true,
+            None,
         )
         .await
         .unwrap()
@@ -155,11 +156,12 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
         .get_or_create_task(TaskType::Ehentai, "eh:artist:cache-reuse".to_string(), None)
         .await
         .unwrap();
-    repo.upsert_eh_subscription(
+    repo.upsert_subscription(
         -200,
         b_task.id,
         crate::db::types::TagFilter::default(),
         None,
+        crate::db::types::DeliveryPreference::default(),
     )
     .await
     .unwrap();
@@ -180,6 +182,7 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
             &variant,
             Some(fingerprint),
             false,
+            None,
         )
         .await
         .unwrap()
@@ -210,7 +213,7 @@ async fn chat_b_reuses_retired_gallery_result_without_source_work() {
         make_eh_client(&eh_server),
         None,
         Arc::new(EhentaiConfig {
-            send_archive: false,
+            default_multi: vec![MultiDelivery::Telegraph],
             ..make_config()
         }),
     )
@@ -301,6 +304,7 @@ async fn fingerprint_change_forces_full_refetch() {
             &variant,
             Some(new_fingerprint),
             false,
+            None,
         )
         .await
         .unwrap()
@@ -331,7 +335,7 @@ async fn fingerprint_change_forces_full_refetch() {
     )
     .await;
     let no_archive_config = Arc::new(EhentaiConfig {
-        send_archive: false,
+        default_multi: vec![MultiDelivery::Telegraph],
         ..make_config()
     });
     EhDownloadWorker::new(
@@ -450,6 +454,7 @@ async fn configured_archive_delivery_then_later_telegraph_subscription() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -550,11 +555,12 @@ async fn configured_archive_delivery_then_later_telegraph_subscription() {
         )
         .await
         .unwrap();
-    repo.upsert_eh_subscription(
+    repo.upsert_subscription(
         -100,
         later_task.id,
         crate::db::types::TagFilter::default(),
         None,
+        crate::db::types::DeliveryPreference::default(),
     )
     .await
     .unwrap();
@@ -575,6 +581,7 @@ async fn configured_archive_delivery_then_later_telegraph_subscription() {
             &variant,
             None,
             true,
+            None,
         )
         .await
         .unwrap()
@@ -695,23 +702,25 @@ async fn overlapping_subscriptions_deliver_gallery_once() {
         .get_or_create_task(TaskType::Ehentai, "eh:artist:overlap-b".to_string(), None)
         .await
         .unwrap();
-    let telegraph_filter = Some(EhFilter {
-        telegraph: true,
+    let telegraph_delivery = crate::db::types::DeliveryPreference {
+        add_telegraph: true,
         ..Default::default()
-    });
-    repo.upsert_eh_subscription(
+    };
+    repo.upsert_subscription(
         -100,
         task_a.id,
         crate::db::types::TagFilter::default(),
-        telegraph_filter.clone(),
+        None,
+        telegraph_delivery.clone(),
     )
     .await
     .unwrap();
-    repo.upsert_eh_subscription(
+    repo.upsert_subscription(
         -100,
         task_b.id,
         crate::db::types::TagFilter::default(),
-        telegraph_filter,
+        None,
+        telegraph_delivery,
     )
     .await
     .unwrap();

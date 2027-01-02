@@ -4,46 +4,44 @@ use crate::bot::notifier::{DownloadButtonConfig, Notifier, ThrottledBot};
 use crate::bot::Command;
 use crate::config::EhentaiConfig;
 use crate::db::repo::Repo;
-use crate::db::types::{TagFilter, TaskType, UserRole};
+use crate::db::types::{DeliveryPreference, TagFilter, TaskType, UserRole};
 use crate::pixiv::client::PixivClient;
 use crate::utils::caption;
-use booru_client::PopularScale;
+use media_publish::{IpfS3PreviewRewriteConfig, TelegraphPublisher};
 use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::ParseMode;
-use teloxide::utils::markdown;
+use teloxide::utils::html;
 use tracing::{error, info};
 
 pub struct BotHandlerConfig {
     pub repo: Arc<Repo>,
-    pub pixiv_client: PixivClient,
+    pub pixiv_client: Option<PixivClient>,
     pub notifier: Notifier,
     pub default_sensitive_tags: Vec<String>,
     pub owner_id: Option<i64>,
     pub is_public_mode: bool,
     pub image_size: pixiv_client::ImageSize,
-    pub download_original_threshold: u8,
     pub require_mention_in_group: bool,
     pub cache_dir: String,
     pub log_dir: String,
     pub booru_registry: Arc<BooruSiteRegistry>,
     pub eh_client: Option<Arc<eh_client::EhClient>>,
     pub eh_config: Arc<EhentaiConfig>,
-    pub has_telegraph: bool,
+    pub telegraph: Option<TelegraphPublisher>,
+    pub rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     pub collection_wakeup: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone)]
 pub struct BotHandler {
     pub(crate) repo: Arc<Repo>,
-    pub(crate) pixiv_client: PixivClient,
+    pub(crate) pixiv_client: Option<PixivClient>,
     pub(crate) notifier: Notifier,
     pub(crate) default_sensitive_tags: Vec<String>,
     pub(crate) owner_id: Option<i64>,
     pub(crate) is_public_mode: bool,
     pub(crate) image_size: pixiv_client::ImageSize,
-    /// 下载原图阈值 (1-10): 图片数量不超过此值时逐张发送原图
-    pub(crate) download_original_threshold: u8,
     /// 群组中是否需要 @bot 才响应 (默认: true)
     pub(crate) require_mention_in_group: bool,
     /// 缓存目录路径 (用于查看磁盘占用)
@@ -53,7 +51,8 @@ pub struct BotHandler {
     pub(crate) booru_registry: Arc<BooruSiteRegistry>,
     pub(crate) eh_client: Option<Arc<eh_client::EhClient>>,
     pub(crate) eh_config: Arc<EhentaiConfig>,
-    pub(crate) has_telegraph: bool,
+    pub(crate) telegraph: Option<TelegraphPublisher>,
+    pub(crate) rewrite_config: Option<IpfS3PreviewRewriteConfig>,
     pub(crate) collection_wakeup: Arc<tokio::sync::Notify>,
 }
 
@@ -67,16 +66,20 @@ impl BotHandler {
             owner_id: config.owner_id,
             is_public_mode: config.is_public_mode,
             image_size: config.image_size,
-            download_original_threshold: config.download_original_threshold,
             require_mention_in_group: config.require_mention_in_group,
             cache_dir: config.cache_dir,
             log_dir: config.log_dir,
             booru_registry: config.booru_registry,
             eh_client: config.eh_client,
             eh_config: config.eh_config,
-            has_telegraph: config.has_telegraph,
+            telegraph: config.telegraph,
+            rewrite_config: config.rewrite_config,
             collection_wakeup: config.collection_wakeup,
         }
+    }
+
+    pub(crate) fn has_telegraph(&self) -> bool {
+        self.telegraph.is_some()
     }
 
     pub async fn handle_command(
@@ -118,46 +121,25 @@ impl BotHandler {
             Command::Sub(args) => self.handle_sub_author(bot, chat_id, user_id, args).await,
             Command::SubRank(args) => self.handle_sub_ranking(bot, chat_id, user_id, args).await,
             Command::SubTag(args) => self.handle_sub_tag(bot, chat_id, user_id, args).await,
-            Command::UnsubTag(args) => self.handle_unsub_tag(bot, chat_id, user_id, args).await,
-            Command::Unsub(args) => self.handle_unsub_author(bot, chat_id, user_id, args).await,
-            Command::UnsubRank(args) => {
-                self.handle_unsub_ranking(bot, chat_id, user_id, args).await
-            }
-            Command::UnsubThis => self.handle_unsub_this(bot, msg, chat_id).await,
+
+            Command::BSub(args) => self.handle_bsub(bot, chat_id, user_id, args).await,
+            Command::BRank(args) => self.handle_brank(bot, chat_id, user_id, args).await,
+            Command::BRand(args) => self.handle_brand(bot, chat_id, user_id, args).await,
+
+            Command::ESub(args) => self.handle_esub(bot, chat_id, user_id, args).await,
+
             Command::List(args) => self.handle_list(bot, chat_id, user_id, args).await,
+            Command::Edit(args) => self.handle_edit(bot, chat_id, user_id, args).await,
+            Command::Unsub(args) => self.handle_unsub(bot, msg, chat_id, user_id, args).await,
+
+            Command::Download(args) => self.handle_download(bot.clone(), msg, chat_id, args).await,
+            Command::Telegraph(args) => self.handle_telegraph(bot, msg, chat_id, args).await,
+            Command::Queue => self.handle_queue(bot, chat_id).await,
 
             Command::Settings => self.handle_settings(bot, chat_id).await,
 
             // Cancel command - handled via dialogue state, no-op here
             Command::Cancel => Ok(()),
-
-            Command::Download(args) => self.handle_download(bot.clone(), msg, chat_id, args).await,
-
-            Command::BSub(args) => self.handle_bsub(bot, chat_id, user_id, args).await,
-            Command::BUnsub(args) => self.handle_bunsub(bot, chat_id, user_id, args).await,
-            Command::BRank(args) => {
-                self.handle_brank(bot, msg.chat.id, user_id, args, None)
-                    .await
-            }
-            Command::BRankDay(args) => {
-                self.handle_brank(bot, msg.chat.id, user_id, args, Some(PopularScale::Day))
-                    .await
-            }
-            Command::BRankWeek(args) => {
-                self.handle_brank(bot, msg.chat.id, user_id, args, Some(PopularScale::Week))
-                    .await
-            }
-            Command::BRankMonth(args) => {
-                self.handle_brank(bot, msg.chat.id, user_id, args, Some(PopularScale::Month))
-                    .await
-            }
-            Command::BRand(args) => self.handle_brand(bot, msg.chat.id, user_id, args).await,
-
-            Command::ESub(args) => self.handle_esub(bot, chat_id, user_id, args).await,
-            Command::EUnsub(args) => self.handle_eunsub(bot, chat_id, user_id, args).await,
-            Command::EDl(args) => self.handle_edl(bot, msg, chat_id, args).await,
-            Command::EStatus {} => self.handle_estatus(bot, chat_id).await,
-            Command::Telegraph(args) => self.handle_telegraph(bot, msg, chat_id, args).await,
 
             // Chat control checks global or current-group privileges at the operation entrypoint.
             Command::EnableChat(args) => self.handle_enable_chat(bot, &msg, args, true).await,
@@ -187,6 +169,10 @@ impl BotHandler {
         text: &str,
         ctx: crate::bot::UserChatContext,
     ) -> ResponseResult<()> {
+        let Some(pixiv_client) = &self.pixiv_client else {
+            return Ok(());
+        };
+
         let links = parse_pixiv_links(text);
         if links.is_empty() {
             return Ok(());
@@ -205,11 +191,18 @@ impl BotHandler {
         for link in links {
             match link {
                 PixivLink::Illust(illust_id) => {
-                    self.handle_illust_link(bot.clone(), chat_id, illust_id, chat_settings)
-                        .await?;
+                    self.handle_illust_link(
+                        bot.clone(),
+                        pixiv_client,
+                        chat_id,
+                        illust_id,
+                        chat_settings,
+                    )
+                    .await?;
                 }
                 PixivLink::User(user_id) => {
-                    self.handle_user_link(bot.clone(), chat_id, user_id).await?;
+                    self.handle_user_link(bot.clone(), pixiv_client, chat_id, user_id)
+                        .await?;
                 }
             }
         }
@@ -221,13 +214,14 @@ impl BotHandler {
     async fn handle_illust_link(
         &self,
         bot: ThrottledBot,
+        pixiv_client: &PixivClient,
         chat_id: ChatId,
         illust_id: u64,
         chat_settings: &crate::db::entities::chats::Model,
     ) -> ResponseResult<()> {
         info!("Fetching illust {} for chat {}", illust_id, chat_id);
 
-        let illust = match self.pixiv_client.get_illust_detail(illust_id).await {
+        let illust = match pixiv_client.get_illust_detail(illust_id).await {
             Ok(illust) => illust,
             Err(e) => {
                 error!("Failed to get illust {}: {:#}", illust_id, e);
@@ -247,7 +241,7 @@ impl BotHandler {
         let download_config = DownloadButtonConfig::for_pixiv_chat(illust.id, chat_settings);
 
         if illust.is_ugoira() {
-            let metadata_result = self.pixiv_client.get_ugoira_metadata(illust.id).await;
+            let metadata_result = pixiv_client.get_ugoira_metadata(illust.id).await;
 
             let metadata = match metadata_result {
                 Ok(metadata) => metadata,
@@ -292,6 +286,7 @@ impl BotHandler {
                 has_spoiler,
                 &download_config,
                 None,
+                false,
             )
             .await;
 
@@ -318,12 +313,13 @@ impl BotHandler {
     async fn handle_user_link(
         &self,
         bot: ThrottledBot,
+        pixiv_client: &PixivClient,
         chat_id: ChatId,
         user_id: u64,
     ) -> ResponseResult<()> {
         info!("Subscribing to user {} for chat {}", user_id, chat_id);
 
-        let author = match self.pixiv_client.get_user_detail(user_id).await {
+        let author = match pixiv_client.get_user_detail(user_id).await {
             Ok(user) => user,
             Err(e) => {
                 error!("Failed to get user {}: {:#}", user_id, e);
@@ -334,39 +330,31 @@ impl BotHandler {
         };
 
         match self
-            .repo
-            .get_or_create_task(
+            .create_or_update_subscription(
+                chat_id.0,
                 TaskType::Author,
-                user_id.to_string(),
-                Some(author.name.clone()),
+                &user_id.to_string(),
+                Some(&author.name),
+                TagFilter::default(),
+                None,
+                DeliveryPreference::default(),
             )
             .await
         {
-            Ok(task) => {
-                match self
-                    .repo
-                    .upsert_subscription(chat_id.0, task.id, TagFilter::default())
-                    .await
-                {
-                    Ok(_) => {
-                        let message = format!(
-                            "✅ 成功订阅作者 *{}* \\(ID: `{}`\\)",
-                            markdown::escape(&author.name),
-                            user_id
-                        );
-                        bot.send_message(chat_id, message)
-                            .parse_mode(ParseMode::MarkdownV2)
-                            .await?;
-                    }
-                    Err(e) => {
-                        error!("Failed to create subscription for {}: {:#}", user_id, e);
-                        bot.send_message(chat_id, "❌ 创建订阅失败").await?;
-                    }
-                }
+            Ok(sub) => {
+                let message = format!(
+                    "✅ 已订阅画师 <b>{}</b>（<code>{}</code>）· 编号 <code>#{}</code>",
+                    html::escape(&author.name),
+                    user_id,
+                    sub.id
+                );
+                bot.send_message(chat_id, message)
+                    .parse_mode(ParseMode::Html)
+                    .await?;
             }
             Err(e) => {
-                error!("Failed to create task for {}: {:#}", user_id, e);
-                bot.send_message(chat_id, "❌ 创建任务失败").await?;
+                error!("Failed to create subscription for {}: {:#}", user_id, e);
+                bot.send_message(chat_id, "❌ 创建订阅失败").await?;
             }
         }
 

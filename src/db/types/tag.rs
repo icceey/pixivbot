@@ -5,7 +5,6 @@ use pixiv_client::Illust;
 use sea_orm::FromJsonQueryResult;
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
-use teloxide::utils::markdown;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, FromJsonQueryResult)]
 #[serde(transparent)]
@@ -51,33 +50,8 @@ pub struct TagFilter {
 }
 
 impl TagFilter {
-    /// Parse filter tags from command arguments.
-    ///
-    /// Format: `+tag1 -tag2 tag3` (tags without prefix are treated as include)
-    ///
-    /// # Example
-    /// ```ignore
-    /// let filter = TagFilter::parse_from_args(&["+原神", "-R-18", "cute"]);
-    /// // include: ["原神", "cute"], exclude: ["R-18"]
-    /// ```
-    pub fn parse_from_args(args: &[&str]) -> Self {
-        let mut include = Vec::new();
-        let mut exclude = Vec::new();
-
-        for arg in args {
-            if let Some(stripped) = arg.strip_prefix('+') {
-                if !stripped.is_empty() {
-                    include.push(stripped.to_string());
-                }
-            } else if let Some(stripped) = arg.strip_prefix('-') {
-                if !stripped.is_empty() {
-                    exclude.push(stripped.to_string());
-                }
-            } else if !arg.is_empty() {
-                include.push(arg.to_string());
-            }
-        }
-
+    /// Construct a TagFilter directly from include/exclude tag lists.
+    pub fn from_parts(include: Vec<String>, exclude: Vec<String>) -> Self {
         Self { include, exclude }
     }
 
@@ -94,32 +68,17 @@ impl TagFilter {
         self.include.is_empty() && self.exclude.is_empty()
     }
 
-    /// Format for display in Telegram messages (MarkdownV2 escaped).
+    /// Format for display in plain text (for HTML escaping or non-MarkdownV2 contexts).
     ///
-    /// Returns a string like `\+tag1 \+tag2 \-tag3`
-    pub fn format_for_display(&self) -> String {
+    /// Returns a string like `+tag1 +tag2 -tag3`.
+    pub fn format_plain(&self) -> String {
         let mut parts = Vec::new();
-
-        if !self.include.is_empty() {
-            let include_str = self
-                .include
-                .iter()
-                .map(|s| markdown::escape(format!("+{}", s).as_str()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            parts.push(include_str);
+        for tag in &self.include {
+            parts.push(format!("+{tag}"));
         }
-
-        if !self.exclude.is_empty() {
-            let exclude_str = self
-                .exclude
-                .iter()
-                .map(|s| markdown::escape(format!("-{}", s).as_str()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            parts.push(exclude_str);
+        for tag in &self.exclude {
+            parts.push(format!("-{tag}"));
         }
-
         parts.join(" ")
     }
 

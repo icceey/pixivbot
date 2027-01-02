@@ -2,7 +2,7 @@ use crate::config::EhentaiConfig;
 use crate::db::repo::eh_download_queue::SOURCE_SUBSCRIPTION;
 use crate::db::repo::eh_gallery_jobs::EhGalleryVariant;
 use crate::db::types::{
-    EhFilter, EhPendingGallery, EhTagState, EhTaskKey, SubscriptionState, TaskType,
+    EhDeliveryModes, EhFilter, EhPendingGallery, EhTagState, EhTaskKey, SubscriptionState, TaskType,
 };
 use crate::db::{entities::subscriptions, repo::Repo};
 use crate::scheduler::helpers::{eh_tag_subscription_state, wait_for_shutdown};
@@ -107,14 +107,8 @@ impl EhEngine {
                 continue;
             }
 
-            let telegraph_default = self.telegraph_default(sub.eh_filter.as_ref());
             let (updated_sub, updated_state, remaining_slots) = self
-                .drain_pending_backlog(
-                    &sub,
-                    state,
-                    self.config.max_push_per_tick,
-                    telegraph_default,
-                )
+                .drain_pending_backlog(&sub, state, self.config.max_push_per_tick)
                 .await?;
             if updated_state.pending_galleries.is_empty() && remaining_slots > 0 {
                 prepared_subs.push((updated_sub, remaining_slots));
@@ -127,10 +121,8 @@ impl EhEngine {
         }
 
         // Compute aggregate filter across subs that still have per-tick capacity.
-        let eh_filters: Vec<Option<&EhFilter>> = prepared_subs
-            .iter()
-            .map(|(s, _)| s.eh_filter.as_ref())
-            .collect();
+        let eh_filters: Vec<Option<&EhFilter>> =
+            prepared_subs.iter().map(|(s, _)| s.eh_filter()).collect();
         let agg_filter = EhFilter::aggregate(&eh_filters);
 
         // Determine the oldest latest_posted_ts across subs (cursor)
@@ -239,9 +231,14 @@ impl EhEngine {
         Ok(all_refs)
     }
 
-    fn telegraph_default(&self, sub_filter: Option<&EhFilter>) -> bool {
-        self.telegraph_available
-            && (self.config.upload_telegraph || sub_filter.map(|f| f.telegraph).unwrap_or(false))
+    fn effective_delivery_modes(
+        &self,
+        sub: &subscriptions::Model,
+        filecount: Option<u32>,
+    ) -> EhDeliveryModes {
+        let single = sub.delivery.effective_single(&self.config.default_single);
+        let multi = sub.delivery.effective_multi(&self.config.default_multi);
+        EhDeliveryModes::resolve_for_gallery(single, &multi, filecount, self.telegraph_available)
     }
 
     pub(super) async fn drain_pending_backlog(
@@ -249,7 +246,6 @@ impl EhEngine {
         sub: &subscriptions::Model,
         mut state: EhTagState,
         mut remaining_slots: usize,
-        telegraph_default: bool,
     ) -> Result<(subscriptions::Model, EhTagState, usize)> {
         let variant = EhGalleryVariant::for_request(
             self.client.is_logged_in(),
@@ -278,6 +274,17 @@ impl EhEngine {
                 );
                 continue;
             }
+            let modes = self.effective_delivery_modes(sub, pending.effective_filecount());
+            if !modes.needs_archive() && !modes.needs_media() && !modes.needs_telegraph() {
+                warn!(
+                    sub_id = sub.id,
+                    chat_id = sub.chat_id,
+                    gid = pending.gid,
+                    "Deferring pending EH gallery: no enabled delivery surface"
+                );
+                still_pending.push(pending);
+                continue;
+            }
             let consumed_slot = match self
                 .repo
                 .enqueue_eh_subscription_download(
@@ -286,10 +293,11 @@ impl EhEngine {
                     pending.gid as i64,
                     &pending.token,
                     &pending.title,
-                    telegraph_default,
+                    modes.needs_telegraph(),
                     &variant,
                     pending.fingerprint.as_deref(),
-                    self.config.send_archive,
+                    self.config.default_sends_archive(),
+                    Some(&modes),
                 )
                 .await
             {
@@ -298,7 +306,10 @@ impl EhEngine {
                 Err(e) => {
                     if !self.repo.subscription_exists(sub.id).await? {
                         self.repo
-                            .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                            .cancel_eh_subscription_queue_entries(
+                                sub.id,
+                                self.config.default_sends_archive(),
+                            )
                             .await?;
                         info!(
                             "Skipping pending EH gallery {} for removed subscription {}",
@@ -325,7 +336,10 @@ impl EhEngine {
             };
             if !self.repo.subscription_exists(sub.id).await? {
                 self.repo
-                    .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                    .cancel_eh_subscription_queue_entries(
+                        sub.id,
+                        self.config.default_sends_archive(),
+                    )
                     .await?;
                 info!(
                     "Removed pending EH gallery {} owner for deleted subscription {}",
@@ -347,7 +361,7 @@ impl EhEngine {
         state.trim_pushed(self.config.pushed_cap);
         if !self.repo.subscription_exists(sub.id).await? {
             self.repo
-                .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                .cancel_eh_subscription_queue_entries(sub.id, self.config.default_sends_archive())
                 .await?;
             return Ok((sub.clone(), state, 0));
         }
@@ -376,14 +390,13 @@ impl EhEngine {
             self.config.as_ref(),
         );
 
-        let sub_filter = sub.eh_filter.as_ref();
+        let sub_filter = sub.eh_filter();
         let mut remaining_slots = max_push;
-        let telegraph_default = self.telegraph_default(sub_filter);
 
         // Step 1: Consume pending backlog first (galleries from previous overflow).
         if !state.pending_galleries.is_empty() {
             let (_updated_sub, updated_state, remaining) = self
-                .drain_pending_backlog(sub, state, remaining_slots, telegraph_default)
+                .drain_pending_backlog(sub, state, remaining_slots)
                 .await?;
             state = updated_state;
             remaining_slots = remaining;
@@ -403,6 +416,7 @@ impl EhEngine {
                 title: g.title.clone(),
                 posted: g.posted,
                 fingerprint: Some(g.source_fingerprint()),
+                filecount: Some(g.filecount),
             })
             .collect();
 
@@ -430,6 +444,17 @@ impl EhEngine {
                 );
                 continue;
             }
+            let modes = self.effective_delivery_modes(sub, gallery.effective_filecount());
+            if !modes.needs_archive() && !modes.needs_media() && !modes.needs_telegraph() {
+                warn!(
+                    sub_id = sub.id,
+                    chat_id = sub.chat_id,
+                    gid = gallery.gid,
+                    "Deferring EH gallery: no enabled delivery surface"
+                );
+                state.pending_galleries.push(gallery);
+                continue;
+            }
             let consumed_slot = match self
                 .repo
                 .enqueue_eh_subscription_download(
@@ -438,10 +463,11 @@ impl EhEngine {
                     gallery.gid as i64,
                     &gallery.token,
                     &gallery.title,
-                    telegraph_default,
+                    modes.needs_telegraph(),
                     &variant,
                     gallery.fingerprint.as_deref(),
-                    self.config.send_archive,
+                    self.config.default_sends_archive(),
+                    Some(&modes),
                 )
                 .await
             {
@@ -450,7 +476,10 @@ impl EhEngine {
                 Err(e) => {
                     if !self.repo.subscription_exists(sub.id).await? {
                         self.repo
-                            .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                            .cancel_eh_subscription_queue_entries(
+                                sub.id,
+                                self.config.default_sends_archive(),
+                            )
                             .await?;
                         info!(
                             "Skipping EH gallery {} for removed subscription {}",
@@ -476,7 +505,10 @@ impl EhEngine {
             };
             if !self.repo.subscription_exists(sub.id).await? {
                 self.repo
-                    .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                    .cancel_eh_subscription_queue_entries(
+                        sub.id,
+                        self.config.default_sends_archive(),
+                    )
                     .await?;
                 info!(
                     "Removed EH gallery {} owner for deleted subscription {}",
@@ -503,7 +535,7 @@ impl EhEngine {
         state.trim_pushed(self.config.pushed_cap);
         if !self.repo.subscription_exists(sub.id).await? {
             self.repo
-                .cancel_eh_subscription_queue_entries(sub.id, self.config.send_archive)
+                .cancel_eh_subscription_queue_entries(sub.id, self.config.default_sends_archive())
                 .await?;
             return Ok(());
         }

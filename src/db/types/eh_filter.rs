@@ -1,35 +1,22 @@
 use eh_client::EhGallery;
-use sea_orm::FromJsonQueryResult;
 use serde::{Deserialize, Serialize};
 
-/// Filter criteria for e-hentai subscriptions.
-///
-/// `telegraph` is NOT part of `task_value_signature` — it is a per-subscription
-/// delivery preference, not a filter that changes which galleries are fetched.
-/// This means two subscriptions with the same query + rating filter but different
-/// telegraph settings share the same task (and thus the same search poll).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]
+/// Pure filter criteria for e-hentai subscriptions (rating and page count).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EhFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_rating: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub min_rating_strict: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_pages: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_pages: Option<u32>,
-    #[serde(default)]
-    pub telegraph: bool,
 }
 
 impl EhFilter {
-    /// True when no filtering criteria are set (telegraph is a delivery preference,
-    /// but `telegraph=true` is treated as non-empty to preserve telegraph-only preferences).
     pub fn is_empty(&self) -> bool {
-        self.min_rating.is_none()
-            && self.min_pages.is_none()
-            && self.max_pages.is_none()
-            && !self.telegraph
+        self.min_rating.is_none() && self.min_pages.is_none() && self.max_pages.is_none()
     }
 
     /// Task-value filter-key signature using value-encoding (not just presence).
@@ -85,8 +72,7 @@ impl EhFilter {
 
     /// Aggregate multiple filters into the loosest one (most permissive).
     ///
-    /// Takes the minimum `min_rating`, minimum `min_pages`, maximum `max_pages`,
-    /// and `telegraph = true` if ANY subscription has it enabled.
+    /// Takes the minimum `min_rating`, minimum `min_pages`, and maximum `max_pages`.
     pub fn aggregate(filters: &[Option<&EhFilter>]) -> EhFilter {
         if filters.is_empty() || filters.iter().any(|f| f.is_none()) {
             return EhFilter::default();
@@ -118,14 +104,11 @@ impl EhFilter {
             None
         };
 
-        let telegraph = filters.iter().any(|f| f.telegraph);
-
         EhFilter {
             min_rating,
             min_rating_strict,
             min_pages,
             max_pages,
-            telegraph,
         }
     }
 
@@ -133,17 +116,14 @@ impl EhFilter {
         let mut parts = Vec::new();
         if let Some(rating) = self.min_rating {
             let operator = if self.min_rating_strict { ">" } else { "≥" };
-            parts.push(format!("rating{operator}{rating}"));
+            parts.push(format!("评分{operator}{rating}"));
         }
         if let Some(pages) = self.min_pages {
-            parts.push(format!("pages≥{pages}"));
+            parts.push(format!("页数≥{pages}"));
         }
         if let Some(pages) = self.max_pages {
-            parts.push(format!("pages≤{pages}"));
+            parts.push(format!("页数≤{pages}"));
         }
-        if self.telegraph {
-            parts.push("telegraph=on".to_string());
-        }
-        parts.join(" ")
+        parts.join(" · ")
     }
 }

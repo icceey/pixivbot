@@ -1,4 +1,5 @@
 //! Database module
+pub mod backup;
 pub mod entities;
 pub mod repo;
 pub mod types;

@@ -19,7 +19,6 @@ fn message(chat: i64, actor: u64) -> Message {
 async fn fixture() -> (MockServer, ThrottledBot, BotHandler) {
     use crate::bot::notifier::Notifier;
     use crate::cache::FileCacheManager;
-    use crate::config::PixivConfig;
     use crate::pixiv::{client::PixivClient, downloader::Downloader};
     let server = MockServer::start().await;
     let sequence = Arc::new(std::sync::atomic::AtomicI32::new(100));
@@ -74,10 +73,7 @@ async fn fixture() -> (MockServer, ThrottledBot, BotHandler) {
     }
     let handler = BotHandler::new(crate::bot::BotHandlerConfig {
         repo,
-        pixiv_client: PixivClient::new(PixivConfig {
-            refresh_token: "fake".into(),
-        })
-        .unwrap(),
+        pixiv_client: Some(PixivClient::new("fake".into()).unwrap()),
         notifier: Notifier::new(
             bot.clone(),
             Arc::new(Downloader::new(
@@ -89,14 +85,14 @@ async fn fixture() -> (MockServer, ThrottledBot, BotHandler) {
         owner_id: Some(1),
         is_public_mode: false,
         image_size: pixiv_client::ImageSize::Large,
-        download_original_threshold: 3,
         require_mention_in_group: true,
         cache_dir: String::new(),
         log_dir: String::new(),
         booru_registry: Arc::new(Default::default()),
         eh_client: None,
         eh_config: Arc::new(Default::default()),
-        has_telegraph: false,
+        telegraph: None,
+        rewrite_config: None,
         collection_wakeup: Arc::default(),
     });
     (server, bot, handler)
@@ -1337,4 +1333,67 @@ async fn clear_confirmation_is_bound_expiring_and_consumed_once() {
             .0,
         ["new"]
     );
+}
+
+#[tokio::test]
+async fn setadmin_and_unsetadmin_sync_target_user_command_menu_without_failing_on_api_error() {
+    let (server, bot, handler) = fixture().await;
+
+    Mock::given(path("/botfake_token/SetMyCommands"))
+        .and(body_partial_json(json!({
+            "scope": {"type": "chat", "chat_id": 2}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(path("/botfake_token/DeleteMyCommands"))
+        .and(body_partial_json(json!({
+            "scope": {"type": "chat", "chat_id": 2}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1. `/setadmin 2` persists Admin and calls SetMyCommands for chat_id=2.
+    command(
+        &handler,
+        &bot,
+        message(-100, 1),
+        Command::SetAdmin("2".into()),
+    )
+    .await;
+    assert_eq!(role(&handler.repo, 2).await, UserRole::Admin);
+
+    // 2. `/unsetadmin 2` persists User and calls DeleteMyCommands for chat_id=2.
+    command(
+        &handler,
+        &bot,
+        message(-100, 1),
+        Command::UnsetAdmin("2".into()),
+    )
+    .await;
+    assert_eq!(role(&handler.repo, 2).await, UserRole::User);
+
+    // 3. When Telegram returns 400 on SetMyCommands, role update still persists and succeeds.
+    Mock::given(path("/botfake_token/SetMyCommands"))
+        .and(body_partial_json(json!({
+            "scope": {"type": "chat", "chat_id": 3}
+        })))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ok": false, "error_code": 400, "description": "Bad Request: chat not found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    command(
+        &handler,
+        &bot,
+        message(-100, 1),
+        Command::SetAdmin("3".into()),
+    )
+    .await;
+    assert_eq!(role(&handler.repo, 3).await, UserRole::Admin);
 }
